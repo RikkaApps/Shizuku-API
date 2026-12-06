@@ -4,7 +4,7 @@
 
 ## Description
 
-`rish` is an Android program for interacting with a shell that runs on a high-privileged daemon process.
+`rish` is an Android program for interacting with a shell that runs on a high-priviled daemon process.
 
 Currently, Shizuku and Sui are two available backends.
 
