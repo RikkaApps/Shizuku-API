@@ -46,6 +46,11 @@ public class UserService extends IUserService.Stub {
     }
 
     @Override
+    public String getIdentity() {
+        return "pid=" + Os.getpid() + ", uid=" + Os.getuid();
+    }
+
+    @Override
     public String doSomething() throws RemoteException {
         return "pid=" + Os.getpid() + ", uid=" + Os.getuid() +
                 ", context=" + getContext() + ", " + stringFromJNI();

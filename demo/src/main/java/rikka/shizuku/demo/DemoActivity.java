@@ -27,6 +27,8 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import rikka.shizuku.Shizuku;
 import rikka.shizuku.ShizukuBinderWrapper;
@@ -52,6 +54,11 @@ public class DemoActivity extends Activity {
     private static final int REQUEST_CODE_PICK_APKS = 1000;
 
     private MainActivityBinding binding;
+    private final ExecutorService userServiceExecutor = Executors.newSingleThreadExecutor();
+    private IUserService userService;
+    private boolean userServiceBinding;
+    private boolean userServiceConnectionRegistered;
+    private boolean destroyed;
 
     private final Shizuku.OnBinderReceivedListener BINDER_RECEIVED_LISTENER = () -> {
         if (Shizuku.isPreV11()) {
@@ -60,7 +67,11 @@ public class DemoActivity extends Activity {
             binding.text1.setText("Binder received");
         }
     };
-    private final Shizuku.OnBinderDeadListener BINDER_DEAD_LISTENER = () -> binding.text1.setText("Binder dead");
+    private final Shizuku.OnBinderDeadListener BINDER_DEAD_LISTENER = () -> {
+        userService = null;
+        userServiceBinding = false;
+        binding.text1.setText("Binder dead");
+    };
     private final Shizuku.OnRequestPermissionResultListener REQUEST_PERMISSION_RESULT_LISTENER = this::onRequestPermissionsResult;
 
     @Override
@@ -106,11 +117,21 @@ public class DemoActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
+        destroyed = true;
 
         Shizuku.removeBinderReceivedListener(BINDER_RECEIVED_LISTENER);
         Shizuku.removeBinderDeadListener(BINDER_DEAD_LISTENER);
         Shizuku.removeRequestPermissionResultListener(REQUEST_PERMISSION_RESULT_LISTENER);
+        if (userServiceConnectionRegistered) {
+            try {
+                Shizuku.unbindUserService(userServiceArgs, userServiceConnection, false);
+            } catch (RuntimeException e) {
+                Log.w("ShizukuSample", "Cannot detach UserService", e);
+            }
+        }
+        userService = null;
+        userServiceExecutor.shutdownNow();
+        super.onDestroy();
     }
 
     private void onRequestPermissionsResult(int requestCode, int grantResult) {
@@ -172,6 +193,10 @@ public class DemoActivity extends Activity {
     }
 
     private boolean checkPermission(int code) {
+        if (!Shizuku.pingBinder()) {
+            binding.text3.setText("Start Shizuku and wait for the binder");
+            return false;
+        }
         if (Shizuku.isPreV11()) {
             return false;
         }
@@ -318,6 +343,30 @@ public class DemoActivity extends Activity {
         binding.text3.setText(res.toString().trim());
     }
 
+    private void invokeGetIdentity() {
+        final IUserService service = userService;
+        if (destroyed || service == null) return;
+        binding.text3.setText("Calling getIdentity()...");
+        userServiceExecutor.execute(() -> {
+            String result;
+            boolean failed;
+            try {
+                result = service.getIdentity();
+                failed = false;
+            } catch (RemoteException | RuntimeException e) {
+                result = "getIdentity failed: " + e;
+                failed = true;
+            }
+            final String message = result;
+            final boolean callFailed = failed;
+            runOnUiThread(() -> {
+                if (destroyed || userService != service) return;
+                if (callFailed) userService = null;
+                binding.text3.setText(message);
+            });
+        });
+    }
+
     private void abandonMySessions() {
         StringBuilder res = new StringBuilder();
         String installer;
@@ -367,44 +416,53 @@ public class DemoActivity extends Activity {
     private final ServiceConnection userServiceConnection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName componentName, IBinder binder) {
-            StringBuilder res = new StringBuilder();
-            res.append("onServiceConnected: ").append(componentName.getClassName()).append('\n');
+            if (destroyed) return;
+            userServiceBinding = false;
             if (binder != null && binder.pingBinder()) {
-                IUserService service = IUserService.Stub.asInterface(binder);
-                try {
-                    res.append(service.doSomething());
-                } catch (RemoteException e) {
-                    e.printStackTrace();
-                    res.append(Log.getStackTraceString(e));
-                }
+                userService = IUserService.Stub.asInterface(binder);
+                invokeGetIdentity();
             } else {
-                res.append("invalid binder for ").append(componentName).append(" received");
+                userService = null;
+                binding.text3.setText("Invalid binder for " + componentName);
             }
-            binding.text3.setText(res.toString().trim());
         }
 
         @Override
         public void onServiceDisconnected(ComponentName componentName) {
+            if (destroyed) return;
+            userService = null;
+            userServiceBinding = false;
+            userServiceConnectionRegistered = false;
             binding.text3.setText("onServiceDisconnected: " + '\n' + componentName.getClassName());
         }
     };
 
     private final Shizuku.UserServiceArgs userServiceArgs =
             new Shizuku.UserServiceArgs(new ComponentName(BuildConfig.APPLICATION_ID, UserService.class.getName()))
+                    .tag("demo-user-service")
                     .daemon(false)
                     .processNameSuffix("service")
                     .debuggable(BuildConfig.DEBUG)
-                    .version(BuildConfig.VERSION_CODE);
+                    .version(BuildConfig.VERSION_CODE + 1);
 
     private void bindUserService() {
+        if (destroyed || userServiceBinding) return;
+        if (userService != null) {
+            invokeGetIdentity();
+            return;
+        }
         StringBuilder res = new StringBuilder();
         try {
             if (Shizuku.getVersion() < 10) {
                 res.append("requires Shizuku API 10");
             } else {
+                userServiceBinding = true;
+                userServiceConnectionRegistered = true;
                 Shizuku.bindUserService(userServiceArgs, userServiceConnection);
+                res.append("Binding UserService...");
             }
         } catch (Throwable tr) {
+            userServiceBinding = false;
             tr.printStackTrace();
             res.append(tr.toString());
         }
@@ -418,6 +476,8 @@ public class DemoActivity extends Activity {
                 res.append("requires Shizuku API 10");
             } else {
                 Shizuku.unbindUserService(userServiceArgs, userServiceConnection, true);
+                userService = null;
+                userServiceBinding = false;
             }
         } catch (Throwable tr) {
             tr.printStackTrace();
@@ -432,6 +492,7 @@ public class DemoActivity extends Activity {
             if (Shizuku.getVersion() < 12) {
                 res.append("requires Shizuku API 12");
             } else {
+                userServiceConnectionRegistered = true;
                 int serviceVersion = Shizuku.peekUserService(userServiceArgs, userServiceConnection);
                 if (serviceVersion != -1) {
                     res.append("Service is running, version ").append(serviceVersion);
