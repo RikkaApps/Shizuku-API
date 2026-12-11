@@ -1,5 +1,5 @@
 # Shizuku-API
-
+readme. md
 Shizuku API is the API provided by [Shizuku](https://github.com/RikkaApps/Shizuku) and [Sui](https://github.com/RikkaApps/Sui). With Shizuku API, you can call your Java/JNI code with root/shell (ADB) identity.
 
 ## Requirements
@@ -249,6 +249,7 @@ We also provides [HiddenApiRefinePlugin](https://github.com/RikkaApps/HiddenApiR
 - Package name was renamed to `rikka.shizuku` (replace all `moe.shizuku.api.` to `rikka.shizuku.`)
 - `ShizukuService` class is renamed to `Shizuku`
 - Methods in `Shizuku` class now throw `RuntimeException` on failure rather than `RemoteException` like other Android APIs
+
 - Listeners are moved from `ShizukuProvider` class to `Shizuku` class
 
 ### Add support for Sui
