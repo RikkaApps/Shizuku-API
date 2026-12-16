@@ -9,9 +9,11 @@ import android.content.IntentFilter;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Process;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -129,30 +131,43 @@ public class ShizukuProvider extends ContentProvider {
 
         Log.d(TAG, "request binder in non-provider process");
 
-        if (receiver == null) {
-            receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context context, Intent intent) {
-                    BinderContainer container = intent.getParcelableExtra(EXTRA_BINDER);
-                    if (container != null && container.binder != null) {
-                        Log.i(TAG, "binder received from broadcast");
-                        Shizuku.onBinderReceived(container.binder, context.getPackageName());
+        synchronized (ShizukuProvider.class) {
+            if (receiver == null) {
+                receiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                            // Pre-API 33 dynamic receivers without a signature permission can be sent
+                            // spoofed broadcasts by other apps; query our own ContentProvider instead.
+                            fetchBinderFromProvider(context);
+                            return;
+                        }
+                        intent.setExtrasClassLoader(BinderContainer.class.getClassLoader());
+                        BinderContainer container = intent.getParcelableExtra(EXTRA_BINDER);
+                        if (container != null && container.binder != null) {
+                            Log.i(TAG, "binder received from broadcast");
+                            Shizuku.onBinderReceived(container.binder, context.getPackageName());
+                        }
                     }
-                }
-            };
+                };
 
-            // The application context, not the one handed in: an Activity's context would keep
-            // the activity alive for as long as the process lives, which is every activity that
-            // ever asked.
-            Context app = context.getApplicationContext() != null
-                    ? context.getApplicationContext() : context;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED), Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED));
+                // The application context, not the one handed in: an Activity's context would keep
+                // the activity alive for as long as the process lives, which is every activity that
+                // ever asked.
+                Context app = context.getApplicationContext() != null
+                        ? context.getApplicationContext() : context;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED), Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED));
+                }
             }
         }
 
+        fetchBinderFromProvider(context);
+    }
+
+    private static void fetchBinderFromProvider(@NonNull Context context) {
         Bundle reply;
         try {
             reply = context.getContentResolver().call(Uri.parse("content://" + context.getPackageName() + ".shizuku"),
@@ -197,6 +212,11 @@ public class ShizukuProvider extends ContentProvider {
     @Nullable
     @Override
     public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
+        int callingUid = Binder.getCallingUid();
+        if (callingUid != Process.myUid() && callingUid != 0 && callingUid != 1000 && callingUid != 2000) {
+            throw new SecurityException("Unauthorized caller uid " + callingUid);
+        }
+
         if (Sui.isSui()) {
             Log.w(TAG, "Provider called when Sui is available. Are you using Shizuku and Sui at the same time?");
             return new Bundle();
