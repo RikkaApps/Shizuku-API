@@ -11,6 +11,9 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.Map;
+import java.util.List;
+import java.util.Iterator;
+import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 
 public abstract class RishService {
@@ -56,7 +59,8 @@ public abstract class RishService {
         // The ones whose client never came back for the exit code.
         HOSTS.values().removeIf(old -> old.exitedLongerAgoThan(EXIT_CODE_KEPT_MS));
 
-        final RishHost host = new RishHost(args, env, dir, tty, stdin, stdout, stderr);
+        final RishHost host = new RishHost(args, onCreateEnv(env, Binder.getCallingUid()), dir, tty, stdin, stdout, stderr);
+        host.ownerUid = Binder.getCallingUid();
         // Started first: one that could not be started has no process to resize or ask about.
         host.start();
         HOSTS.put(callingPid, host);
@@ -87,6 +91,34 @@ public abstract class RishService {
         int exitCode = host.getExitCode();
         HOSTS.remove(callingPid, host);
         return exitCode;
+    }
+
+    /**
+     * Takes away the sessions [uid] opened that still run, and returns their pids, for the caller
+     * to end with what they started. For a revoke: a session otherwise ends only when its client
+     * closes it, and anything it put in the background goes on after that.
+     */
+    public List<Integer> takeRunningPidsOfUid(int uid) {
+        List<Integer> pids = new ArrayList<>();
+        Iterator<Map.Entry<Integer, RishHost>> it = HOSTS.entrySet().iterator();
+        while (it.hasNext()) {
+            RishHost host = it.next().getValue();
+            if (host.ownerUid == uid) {
+                if (host.isRunning()) {
+                    pids.add(host.getPid());
+                }
+                it.remove();
+            }
+        }
+        return pids;
+    }
+
+    /**
+     * The environment of a session [uid] opens: [env] as the client sent it, or null to inherit
+     * this process's. For the server to mark what it starts for each app.
+     */
+    protected String[] onCreateEnv(String[] env, int uid) {
+        return env;
     }
 
     public abstract void enforceCallingPermission(String func);

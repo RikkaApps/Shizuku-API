@@ -11,6 +11,7 @@ import java.util.UUID;
 
 import moe.shizuku.server.IShizukuServiceConnection;
 import rikka.shizuku.server.util.HandlerUtil;
+import rikka.shizuku.server.util.ProcessTree;
 import rikka.shizuku.server.util.Logger;
 
 public abstract class UserServiceRecord {
@@ -38,6 +39,11 @@ public abstract class UserServiceRecord {
     public IBinder service;
     public final RemoteCallbackList<IShizukuServiceConnection> callbacks = new ConnectionList();
     public volatile boolean daemon;
+    /** The pid of the service process, or -1 when it was not sent. */
+    public volatile int pid = -1;
+
+    /** How long a service has to exit by itself once it is asked to. */
+    private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;
 
     public UserServiceRecord(int versionCode, boolean daemon) {
@@ -150,6 +156,16 @@ public abstract class UserServiceRecord {
         }
 
         if (service != null && service.pingBinder()) {
+            final IBinder destroyed = service;
+            final int destroyedPid = pid;
+            // Asked to stop, which is all the app's code is obliged to hear: one whose destroy()
+            // does not exit would go on running with the server's privileges after a revoke.
+            HandlerUtil.getMainHandler().postDelayed(() -> {
+                if (destroyedPid > 0 && destroyed.pingBinder()) {
+                    LOGGER.w("Service record %s did not exit when asked; killing pid %d", token, destroyedPid);
+                    ProcessTree.kill(destroyedPid);
+                }
+            }, DESTROY_GRACE_MS);
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
             try {

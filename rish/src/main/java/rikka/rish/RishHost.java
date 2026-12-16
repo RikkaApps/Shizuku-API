@@ -124,6 +124,14 @@ public class RishHost {
         return pid;
     }
 
+    /** The uid of the app that opened the session, or -1. */
+    volatile int ownerUid = -1;
+
+    /** Whether the process has not ended yet, so its pid is still its own. */
+    boolean isRunning() {
+        return pid > 0 && exitedAt == NOT_EXITED;
+    }
+
     /** Whether the process ended more than [ms] milliseconds ago. */
     boolean exitedLongerAgoThan(long ms) {
         long at = exitedAt;

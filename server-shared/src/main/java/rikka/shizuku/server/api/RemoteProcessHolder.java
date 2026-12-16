@@ -1,5 +1,7 @@
 package rikka.shizuku.server.api;
 
+import rikka.shizuku.server.util.ProcessTree;
+
 import android.os.Build;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
@@ -18,6 +20,9 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
 
     private final Process process;
     private final IBinder token;
+    /** The uid of the app that started it, or -1. */
+    private final int ownerUid;
+    private final int pid;
     private DeathRecipient deathRecipient;
 
     /**
@@ -30,8 +35,14 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
     private boolean errTaken;
 
     public RemoteProcessHolder(Process process, IBinder token) {
+        this(process, token, -1);
+    }
+
+    public RemoteProcessHolder(Process process, IBinder token, int ownerUid) {
         this.process = process;
         this.token = token;
+        this.ownerUid = ownerUid;
+        this.pid = ProcessTree.pidOf(process);
 
         if (token != null) {
             try {
@@ -125,6 +136,23 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         return process.exitValue();
     }
 
+    public int getOwnerUid() {
+        return ownerUid;
+    }
+
+    /**
+     * Ends the process with everything it started, for a revoke. [destroy] ends only the process
+     * itself, which is what clients expect when they or their app end: some start a daemon on
+     * purpose with {@code sh -c "... &"}.
+     */
+    public void destroyWithDescendants() {
+        // Only while it runs: once it has ended and been reaped, its pid may be someone else's.
+        if (isRunning()) {
+            ProcessTree.kill(pid);
+        }
+        destroy();
+    }
+
     @Override
     public void destroy() {
         unlinkDeath();
@@ -141,6 +169,15 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         } catch (Throwable ignored) {
         }
         process.destroy();
+    }
+
+    private boolean isRunning() {
+        try {
+            process.exitValue();
+            return false;
+        } catch (IllegalThreadStateException e) {
+            return true;
+        }
     }
 
     @Override

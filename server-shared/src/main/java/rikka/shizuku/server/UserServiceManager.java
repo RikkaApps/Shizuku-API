@@ -34,6 +34,8 @@ import java.util.concurrent.Executors;
 import moe.shizuku.server.IShizukuServiceConnection;
 import rikka.hidden.compat.PackageManagerApis;
 import rikka.shizuku.ShizukuApiConstants;
+import rikka.shizuku.server.util.ProcessTree;
+import rikka.shizuku.server.util.HandlerUtil;
 import rikka.shizuku.server.util.AbiUtil;
 import rikka.shizuku.server.util.Logger;
 import rikka.shizuku.server.util.UserHandleCompat;
@@ -258,7 +260,10 @@ public abstract class UserServiceManager {
             // catches it on the executor's thread.
             String cmd = getUserServiceStartCmd(record, key, token, packageName, classname, processNameSuffix, callingUid, use32Bits && AbiUtil.has32Bit(), debug);
             File devNull = new File("/dev/null");
-            java.lang.Process process = new ProcessBuilder("sh")
+            ProcessBuilder builder = new ProcessBuilder("sh");
+            // Marked with its app, as every process started for one (see ProcessTree.OWNER_ENV).
+            builder.environment().put(ProcessTree.OWNER_ENV, String.valueOf(callingUid));
+            java.lang.Process process = builder
                     .redirectOutput(devNull)
                     .redirectError(devNull)
                     .start();
@@ -281,10 +286,18 @@ public abstract class UserServiceManager {
             UserServiceRecord record, String key, String token, String packageName,
             String classname, String processNameSuffix, int callingUid, boolean use32Bits, boolean debug);
 
-    private void destroyOrphanBinder(IBinder binder) {
+    private void destroyOrphanBinder(IBinder binder, int pid) {
         if (binder == null || !binder.pingBinder()) {
             return;
         }
+
+        // As for a record's service: killed if it does not exit when asked.
+        HandlerUtil.getMainHandler().postDelayed(() -> {
+            if (pid > 0 && binder.pingBinder()) {
+                LOGGER.w("Orphaned user service did not exit when asked; killing pid %d", pid);
+                ProcessTree.kill(pid);
+            }
+        }, 5000);
 
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
@@ -317,12 +330,13 @@ public abstract class UserServiceManager {
                 orphan = true;
             } else {
                 LOGGER.v("Received binder for service record %s", token);
+                entry.getValue().pid = options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1);
                 entry.getValue().setBinder(binder);
             }
         }
         if (orphan) {
             LOGGER.w("Received binder for unknown/expired token %s; destroying the attaching service", token);
-            destroyOrphanBinder(binder);
+            destroyOrphanBinder(binder, options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1));
         }
     }
 
