@@ -6,6 +6,7 @@ import java.util.List;
 
 import rikka.shizuku.server.util.Logger;
 
+/** What each uid may do. Implementations change it while holding the lock of the object itself. */
 public abstract class ConfigManager {
 
     protected static final Logger LOGGER = new Logger("ConfigManager");
