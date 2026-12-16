@@ -17,7 +17,7 @@ public class RishHost {
         byte[][] bytes = new byte[array.length][];
         int count = bytes.length; // For added NUL bytes
         for (int i = 0; i < bytes.length; i++) {
-            bytes[i] = array[i].getBytes();
+            bytes[i] = array[i] != null ? array[i].getBytes() : new byte[0];
             count += bytes[i].length;
         }
         byte[] block = new byte[count];
@@ -60,20 +60,25 @@ public class RishHost {
     private final int stderr;
     private int pid;
     private int ptmx;
-    private int exitCode = Integer.MAX_VALUE;
+    private volatile int exitCode = Integer.MAX_VALUE;
+    private volatile Runnable onExit;
 
     public RishHost(
             String[] args, String[] env, String dir,
             byte tty,
             ParcelFileDescriptor stdin, ParcelFileDescriptor stdout, ParcelFileDescriptor stderr) {
 
-        this.args = args;
+        this.args = args != null ? args : new String[0];
         this.env = env;
         this.dir = dir;
         this.tty = tty;
         this.stdin = detachFd(stdin);
         this.stdout = detachFd(stdout);
         this.stderr = detachFd(stderr);
+    }
+
+    public void setOnExit(Runnable onExit) {
+        this.onExit = onExit;
     }
 
     /**
@@ -92,11 +97,23 @@ public class RishHost {
                 envBlock, env != null ? env.length : -1,
                 dirBlock,
                 tty, stdin, stdout, stderr);
+        if (result == null || result.length < 2) {
+            throw new IllegalStateException("Unable to start rish host");
+        }
 
         pid = result[0];
         ptmx = result[1];
 
-        new Thread(() -> exitCode = waitFor(pid)).start();
+        new Thread(() -> {
+            try {
+                exitCode = waitFor(pid);
+            } finally {
+                Runnable callback = onExit;
+                if (callback != null) {
+                    callback.run();
+                }
+            }
+        }).start();
     }
 
     public int getPid() {

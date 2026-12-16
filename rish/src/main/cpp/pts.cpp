@@ -39,11 +39,13 @@ int restore_fd(int fd, const termios &old_termios) {
 static int write_full(int fd, const void *buf, size_t count) {
     while (count > 0) {
         ssize_t size = write(fd, buf, count < SSIZE_MAX ? count : SSIZE_MAX);
-        if (size <= 0) {
+        if (size < 0) {
             if (errno == EINTR)
                 continue;
-            else
-                return -1;
+            return -1;
+        }
+        if (size == 0) {
+            return -1;
         }
         buf = (const void *) ((uintptr_t) buf + size);
         count -= size;
@@ -84,12 +86,22 @@ static void *transfer_thread(void *_data) {
 
 void transfer_async(int in, int out, const std::function<void()> &function, bool close_in, bool close_out) {
     pthread_t pthread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     auto *data = new transfer_thread_data{in, out, close_in, close_out, function};
-    pthread_create(&pthread, nullptr, transfer_thread, data);
+    int rc = pthread_create(&pthread, &attr, transfer_thread, data);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        delete data;
+        if (close_in && in >= 0) close(in);
+        if (close_out && out >= 0) close(out);
+        if (function) function();
+    }
 }
 
 int open_ptmx() {
-    int fd = open("/dev/ptmx", O_RDWR);
+    int fd = open("/dev/ptmx", O_RDWR | O_CLOEXEC | O_NOCTTY);
     if (fd == -1) {
         return -1;
     }
