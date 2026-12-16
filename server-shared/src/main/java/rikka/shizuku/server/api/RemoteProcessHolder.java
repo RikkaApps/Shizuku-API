@@ -2,6 +2,7 @@ package rikka.shizuku.server.api;
 
 import rikka.shizuku.server.util.ProcessTree;
 
+import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
@@ -9,6 +10,7 @@ import android.os.RemoteException;
 
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import moe.shizuku.server.IRemoteProcess;
 import rikka.shizuku.server.util.Logger;
@@ -120,13 +122,39 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         }
     }
 
+    /**
+     * How many calls may wait for a process at once. Each holds one of the server's binder
+     * threads (about 15, shared by every app) until its process ends, and once they are all
+     * taken the server answers nobody. Clients built with the current library ask alive()
+     * instead; this is for those built with an older one.
+     */
+    private static final int MAX_BLOCKING_WAITS = 6;
+
+    private static final AtomicInteger BLOCKING_WAITS = new AtomicInteger();
+
+    /** Takes one of the blocking waits, or throws when they are all in use. */
+    private static void takeBlockingWait() {
+        if (BLOCKING_WAITS.incrementAndGet() > MAX_BLOCKING_WAITS) {
+            BLOCKING_WAITS.decrementAndGet();
+            LOGGER.w("refused a blocking wait from uid %d: %d already in progress", Binder.getCallingUid(), MAX_BLOCKING_WAITS);
+            throw new IllegalStateException("Too many processes are being waited for at once; poll alive() instead");
+        }
+    }
+
     @Override
     public int waitFor() {
+        // One that has ended already takes no thread.
+        if (!isRunning()) {
+            unlinkDeath();
+            return process.exitValue();
+        }
+        takeBlockingWait();
         try {
             return process.waitFor();
         } catch (InterruptedException e) {
             throw new IllegalStateException(e);
         } finally {
+            BLOCKING_WAITS.decrementAndGet();
             unlinkDeath();
         }
     }
@@ -193,6 +221,19 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
     @Override
     public boolean waitForTimeout(long timeout, String unitName) throws RemoteException {
         TimeUnit unit = TimeUnit.valueOf(unitName);
+        if (!isRunning()) {
+            unlinkDeath();
+            return true;
+        }
+        takeBlockingWait();
+        try {
+            return waitForTimeoutInternal(timeout, unit);
+        } finally {
+            BLOCKING_WAITS.decrementAndGet();
+        }
+    }
+
+    private boolean waitForTimeoutInternal(long timeout, TimeUnit unit) throws RemoteException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 boolean exited = process.waitFor(timeout, unit);

@@ -88,10 +88,25 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
         return es;
     }
 
+    /** How long to sleep between two looks at the remote process, at most. */
+    private static final long POLL_MAX_MS = 200;
+
+    /**
+     * Waits for the process to end.
+     * <p>
+     * Asked at intervals rather than with one blocking call: a blocking call keeps one of the
+     * server's few binder threads for as long as the process runs, and once a handful of apps
+     * wait on long commands, the server stops answering anyone.
+     */
     @Override
     public int waitFor() throws InterruptedException {
         try {
-            int code = remote.waitFor();
+            long sleep = 5;
+            while (remote.alive()) {
+                Thread.sleep(sleep);
+                sleep = Math.min(sleep * 2, POLL_MAX_MS);
+            }
+            int code = remote.exitValue();
             CACHE.remove(this);
             return code;
         } catch (RemoteException e) {
@@ -131,13 +146,21 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
         }
     }
 
+    /** Like {@link #waitFor()}, asked at intervals, for at most {@code timeout}. */
     public boolean waitForTimeout(long timeout, TimeUnit unit) throws InterruptedException {
         try {
-            boolean exited = remote.waitForTimeout(timeout, unit.toString());
-            if (exited) {
-                CACHE.remove(this);
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            long sleep = 5;
+            while (remote.alive()) {
+                long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (left <= 0) {
+                    return false;
+                }
+                Thread.sleep(Math.min(sleep, left));
+                sleep = Math.min(sleep * 2, POLL_MAX_MS);
             }
-            return exited;
+            CACHE.remove(this);
+            return true;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
