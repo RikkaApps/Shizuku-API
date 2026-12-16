@@ -1,5 +1,6 @@
 package rikka.shizuku;
 
+import android.os.DeadObjectException;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
@@ -22,29 +23,37 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     private static final String TAG = "ShizukuRemoteProcess";
 
-    private IRemoteProcess remote;
+    /**
+     * Never cleared, also not when the remote process dies: a call on a dead binder fails with a
+     * RemoteException that every method here handles, while a field cleared from a binder thread
+     * failed with a NullPointerException in whichever method was running.
+     */
+    private final IRemoteProcess remote;
     private OutputStream os;
     private InputStream is;
+    private InputStream es;
 
     ShizukuRemoteProcess(IRemoteProcess remote) {
         this.remote = remote;
+
+        // The reference to the binder object must be hold. Added before the death is listened for,
+        // or a process that dies in between would be removed first and then stay in here.
+        CACHE.add(this);
+
         try {
             this.remote.asBinder().linkToDeath((IBinder.DeathRecipient) () -> {
-                this.remote = null;
                 Log.v(TAG, "remote process is dead");
 
                 CACHE.remove(ShizukuRemoteProcess.this);
             }, 0);
         } catch (RemoteException e) {
             Log.e(TAG, "linkToDeath", e);
+            CACHE.remove(this);
         }
-
-        // The reference to the binder object must be hold
-        CACHE.add(this);
     }
 
     @Override
-    public OutputStream getOutputStream() {
+    public synchronized OutputStream getOutputStream() {
         if (os == null) {
             try {
                 os = new ParcelFileDescriptor.AutoCloseOutputStream(remote.getOutputStream());
@@ -56,7 +65,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     }
 
     @Override
-    public InputStream getInputStream() {
+    public synchronized InputStream getInputStream() {
         if (is == null) {
             try {
                 is = new ParcelFileDescriptor.AutoCloseInputStream(remote.getInputStream());
@@ -68,18 +77,23 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     }
 
     @Override
-    public InputStream getErrorStream() {
-        try {
-            return new ParcelFileDescriptor.AutoCloseInputStream(remote.getErrorStream());
-        } catch (RemoteException e) {
-            throw new RuntimeException(e);
+    public synchronized InputStream getErrorStream() {
+        if (es == null) {
+            try {
+                es = new ParcelFileDescriptor.AutoCloseInputStream(remote.getErrorStream());
+            } catch (RemoteException e) {
+                throw new RuntimeException(e);
+            }
         }
+        return es;
     }
 
     @Override
     public int waitFor() throws InterruptedException {
         try {
-            return remote.waitFor();
+            int code = remote.waitFor();
+            CACHE.remove(this);
+            return code;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -96,8 +110,12 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     @Override
     public void destroy() {
+        CACHE.remove(this);
         try {
             remote.destroy();
+        } catch (DeadObjectException e) {
+            // The server is gone, and the process with it.
+            Log.v(TAG, "destroy: remote process is already dead");
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -106,6 +124,8 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     public boolean alive() {
         try {
             return remote.alive();
+        } catch (DeadObjectException e) {
+            return false;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -113,7 +133,11 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     public boolean waitForTimeout(long timeout, TimeUnit unit) throws InterruptedException {
         try {
-            return remote.waitForTimeout(timeout, unit.toString());
+            boolean exited = remote.waitForTimeout(timeout, unit.toString());
+            if (exited) {
+                CACHE.remove(this);
+            }
+            return exited;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
