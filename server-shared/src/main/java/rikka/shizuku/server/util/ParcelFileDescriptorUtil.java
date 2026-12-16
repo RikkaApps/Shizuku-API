@@ -15,8 +15,14 @@ public class ParcelFileDescriptorUtil {
         ParcelFileDescriptor readSide = pipe[0];
         ParcelFileDescriptor writeSide = pipe[1];
 
-        new TransferThread(inputStream, new ParcelFileDescriptor.AutoCloseOutputStream(writeSide))
-                .start();
+        try {
+            new TransferThread(inputStream, new ParcelFileDescriptor.AutoCloseOutputStream(writeSide))
+                    .start();
+        } catch (Throwable t) {
+            try { readSide.close(); } catch (IOException ignored) {}
+            try { writeSide.close(); } catch (IOException ignored) {}
+            throw t;
+        }
 
         return readSide;
     }
@@ -26,8 +32,14 @@ public class ParcelFileDescriptorUtil {
         ParcelFileDescriptor readSide = pipe[0];
         ParcelFileDescriptor writeSide = pipe[1];
 
-        new TransferThread(new ParcelFileDescriptor.AutoCloseInputStream(readSide), outputStream)
-                .start();
+        try {
+            new TransferThread(new ParcelFileDescriptor.AutoCloseInputStream(readSide), outputStream)
+                    .start();
+        } catch (Throwable t) {
+            try { readSide.close(); } catch (IOException ignored) {}
+            try { writeSide.close(); } catch (IOException ignored) {}
+            throw t;
+        }
 
         return writeSide;
     }
@@ -49,9 +61,11 @@ public class ParcelFileDescriptorUtil {
             int len;
 
             try {
-                while ((len = mIn.read(buf)) > 0) {
-                    mOut.write(buf, 0, len);
-                    mOut.flush();
+                while ((len = mIn.read(buf)) != -1) {
+                    if (len > 0) {
+                        mOut.write(buf, 0, len);
+                        mOut.flush();
+                    }
                 }
             } catch (IOException e) {
                 Log.e("TransferThread", Log.getStackTraceString(e));
