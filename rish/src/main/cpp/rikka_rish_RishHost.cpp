@@ -4,10 +4,12 @@
 #include <fcntl.h>
 #include <cstdlib>
 #include <cstring>
-#include <wait.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <android/log.h>
 #include <pthread.h>
-#include <atomic>
+#include <cerrno>
+#include <csignal>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -15,20 +17,36 @@
 #include "logging.h"
 #include "pts.h"
 
-static std::mutex g_children_mutex;
-static std::unordered_map<pid_t, std::shared_ptr<std::atomic_bool>> g_active_children;
+/**
+ * A forked process that has not been waited for yet, and the descriptor its window size is set
+ * through.
+ *
+ * The descriptor is one of its own, closed here when the process has ended. The transfer threads
+ * close theirs whenever their side is done, and a number kept elsewhere would by then belong to
+ * whatever the server opened next.
+ */
+struct Child {
+    bool reaped = false;
+    int ptmx = -1;
+};
 
-static int setWindowSize(int ptmx, jlong size) {
-    if (ptmx < 0) {
-        return -1;
-    }
+/** Guards the map and everything in it. */
+static std::mutex g_children_mutex;
+static std::unordered_map<pid_t, std::shared_ptr<Child>> g_children;
+
+static int setWindowSize(pid_t pid, jlong size) {
     static_assert(sizeof(jlong) == sizeof(winsize));
     winsize w{};
     std::memcpy(&w, &size, sizeof(w));
 
     LOGD("setWindowSize %d %d %d %d", w.ws_row, w.ws_col, w.ws_xpixel, w.ws_ypixel);
 
-    if (ioctl(ptmx, TIOCSWINSZ, &w) == -1) {
+    std::lock_guard<std::mutex> lock(g_children_mutex);
+    auto it = g_children.find(pid);
+    if (it == g_children.end() || it->second->ptmx < 0) {
+        return -1;
+    }
+    if (ioctl(it->second->ptmx, TIOCSWINSZ, &w) == -1) {
         PLOGE("ioctl TIOCSWINSZ");
         return -1;
     }
@@ -79,7 +97,22 @@ static void setCloexec(int fd) {
     }
 }
 
-static jintArray RishHost_startHost(
+/** Throws, unless an exception is pending already: calling into JNI with one aborts the process. */
+static void throwJava(JNIEnv *env, const char *className, const char *message) {
+    if (env->ExceptionCheck()) {
+        return;
+    }
+    jclass clazz = env->FindClass(className);
+    if (clazz != nullptr) {
+        env->ThrowNew(clazz, message);
+    }
+}
+
+static const char *getBytes(JNIEnv *env, jbyteArray array) {
+    return array ? (const char *) env->GetByteArrayElements(array, nullptr) : nullptr;
+}
+
+static jint RishHost_startHost(
         JNIEnv *env, jclass,
         jbyteArray argBlock, jint argc,
         jbyteArray envBlock, jint envc,
@@ -87,57 +120,15 @@ static jintArray RishHost_startHost(
         jbyte tty,
         jint stdin_read, jint stdout_write, jint stderr_write) {
 
-    constexpr jint kMaxCount = 4096;
-    if (argc < 0 || argc > kMaxCount || envc < -1 || envc > kMaxCount) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid argument count");
-        return nullptr;
-    }
-
     bool in_tty = tty & ATTY_IN;
     bool out_tty = tty & ATTY_OUT;
     bool err_tty = tty & ATTY_ERR;
 
-    int ptmx = -1;
-    if (tty) {
-        ptmx = open_ptmx();
-        if (ptmx == -1) {
-            env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unable to open ptmx");
-            return nullptr;
-        }
-        LOGD("ptmx %d", ptmx);
-    }
-
+    // ptmx is the descriptor the window size is set through; each transfer has one of its own.
+    int ptmx = -1, ptmx_in = -1, ptmx_out = -1, dev_null = -1;
     int stdin_pipe[2]{-1, -1}, stdout_pipe[2]{-1, -1}, stderr_pipe[2]{-1, -1};
 
-    auto cleanup_fds = [&]() {
-        closeFdIfOpen(ptmx);
-        closeFdIfOpen(stdin_pipe[0]);
-        closeFdIfOpen(stdin_pipe[1]);
-        closeFdIfOpen(stdout_pipe[0]);
-        closeFdIfOpen(stdout_pipe[1]);
-        closeFdIfOpen(stderr_pipe[0]);
-        closeFdIfOpen(stderr_pipe[1]);
-    };
-
-    LOGD("istty stdin %d stdout %d stderr %d", (tty & ATTY_IN) ? 1 : 0, (tty & ATTY_OUT) ? 1 : 0, (tty & ATTY_ERR) ? 1 : 0);
-
-    if ((!in_tty && pipe2(stdin_pipe, O_CLOEXEC) == -1) ||
-        (!out_tty && pipe2(stdout_pipe, O_CLOEXEC) == -1) ||
-        (!err_tty && pipe2(stderr_pipe, O_CLOEXEC) == -1)) {
-        cleanup_fds();
-        closeFdIfOpen(stdin_read);
-        closeFdIfOpen(stdout_write);
-        closeFdIfOpen(stderr_write);
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unable to create pipes");
-        return nullptr;
-    }
-
-    const char *pargBlock = argBlock ? (const char *) env->GetByteArrayElements(argBlock, nullptr) : nullptr;
-    jsize argLen = argBlock ? env->GetArrayLength(argBlock) : 0;
-    const char *penvBlock = (envc > 0 && envBlock) ? (const char *) env->GetByteArrayElements(envBlock, nullptr) : nullptr;
-    jsize envLen = (envc > 0 && envBlock) ? env->GetArrayLength(envBlock) : 0;
-    const char *pdir = dirBlock ? (const char *) env->GetByteArrayElements(dirBlock, nullptr) : nullptr;
-    jsize dirLen = dirBlock ? env->GetArrayLength(dirBlock) : 0;
+    const char *pargBlock = nullptr, *penvBlock = nullptr, *pdir = nullptr;
 
     auto release_all = [&]() {
         if (pargBlock) env->ReleaseByteArrayElements(argBlock, (jbyte *) pargBlock, JNI_ABORT);
@@ -145,41 +136,80 @@ static jintArray RishHost_startHost(
         if (pdir) env->ReleaseByteArrayElements(dirBlock, (jbyte *) pdir, JNI_ABORT);
     };
 
+    // The three descriptors from the client were detached from their Java owners, so every way
+    // out of here that did not start a process has to close them too.
+    auto fail = [&](const char *className, const char *message) -> jint {
+        for (int fd: {ptmx, ptmx_in, ptmx_out, dev_null,
+                      stdin_pipe[0], stdin_pipe[1],
+                      stdout_pipe[0], stdout_pipe[1],
+                      stderr_pipe[0], stderr_pipe[1],
+                      (int) stdin_read, (int) stdout_write, (int) stderr_write}) {
+            closeFdIfOpen(fd);
+        }
+        release_all();
+        throwJava(env, className, message);
+        return -1;
+    };
+    constexpr const char *kIllegalArgument = "java/lang/IllegalArgumentException";
+    constexpr const char *kIllegalState = "java/lang/IllegalStateException";
+
+    constexpr jint kMaxCount = 4096;
+    if (argc < 0 || argc > kMaxCount || envc < -1 || envc > kMaxCount) {
+        return fail(kIllegalArgument, "Invalid argument count");
+    }
+
+    if (tty) {
+        ptmx = open_ptmx();
+        if (ptmx == -1) {
+            return fail(kIllegalState, "Unable to open ptmx");
+        }
+        LOGD("ptmx %d", ptmx);
+
+        if (in_tty) ptmx_in = fcntl(ptmx, F_DUPFD_CLOEXEC, 0);
+        ptmx_out = fcntl(ptmx, F_DUPFD_CLOEXEC, 0);
+        if (!out_tty) dev_null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if ((in_tty && ptmx_in == -1) || ptmx_out == -1 || (!out_tty && dev_null == -1)) {
+            return fail(kIllegalState, "Unable to duplicate ptmx");
+        }
+    }
+
+    LOGD("istty stdin %d stdout %d stderr %d", in_tty ? 1 : 0, out_tty ? 1 : 0, err_tty ? 1 : 0);
+
+    if ((!in_tty && pipe2(stdin_pipe, O_CLOEXEC) == -1) ||
+        (!out_tty && pipe2(stdout_pipe, O_CLOEXEC) == -1) ||
+        (!err_tty && pipe2(stderr_pipe, O_CLOEXEC) == -1)) {
+        return fail(kIllegalState, "Unable to create pipes");
+    }
+
+    bool has_env = envc > 0 && envBlock != nullptr;
+    pargBlock = getBytes(env, argBlock);
+    if (argBlock && !pargBlock) return fail(kIllegalState, "Unable to read argBlock");
+    penvBlock = has_env ? getBytes(env, envBlock) : nullptr;
+    if (has_env && !penvBlock) return fail(kIllegalState, "Unable to read envBlock");
+    pdir = getBytes(env, dirBlock);
+    if (dirBlock && !pdir) return fail(kIllegalState, "Unable to read dirBlock");
+
+    jsize argLen = argBlock ? env->GetArrayLength(argBlock) : 0;
+    jsize envLen = has_env ? env->GetArrayLength(envBlock) : 0;
+    jsize dirLen = dirBlock ? env->GetArrayLength(dirBlock) : 0;
+
     std::vector<const char *> argv;
     argv.reserve((size_t) argc + 2);
     argv.push_back("/system/bin/sh");
     if (!initVectorFromBlock(argv, pargBlock, argLen, argc)) {
-        release_all();
-        cleanup_fds();
-        closeFdIfOpen(stdin_read);
-        closeFdIfOpen(stdout_write);
-        closeFdIfOpen(stderr_write);
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Malformed argBlock");
-        return nullptr;
+        return fail(kIllegalArgument, "Malformed argBlock");
     }
 
     std::vector<const char *> envv;
     if (envc > 0) {
         envv.reserve((size_t) envc + 1);
         if (!initVectorFromBlock(envv, penvBlock, envLen, envc)) {
-            release_all();
-            cleanup_fds();
-            closeFdIfOpen(stdin_read);
-            closeFdIfOpen(stdout_write);
-            closeFdIfOpen(stderr_write);
-            env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Malformed envBlock");
-            return nullptr;
+            return fail(kIllegalArgument, "Malformed envBlock");
         }
     }
 
     if (pdir != nullptr && !isCStringWithin(pdir, dirLen)) {
-        release_all();
-        cleanup_fds();
-        closeFdIfOpen(stdin_read);
-        closeFdIfOpen(stdout_write);
-        closeFdIfOpen(stderr_write);
-        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Malformed dirBlock");
-        return nullptr;
+        return fail(kIllegalArgument, "Malformed dirBlock");
     }
 
     for (int i = 0; i < argc + 1; ++i) {
@@ -192,73 +222,59 @@ static jintArray RishHost_startHost(
 
     auto pid = fork();
     if (pid == -1) {
-        release_all();
-        cleanup_fds();
-        closeFdIfOpen(stdin_read);
-        closeFdIfOpen(stdout_write);
-        closeFdIfOpen(stderr_write);
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Unable to fork");
-        return nullptr;
+        return fail(kIllegalState, "Unable to fork");
     }
 
     if (pid > 0) {
         release_all();
 
-        auto reaped = std::make_shared<std::atomic_bool>(false);
+        auto child = std::make_shared<Child>();
+        child->ptmx = ptmx;
         {
             std::lock_guard<std::mutex> lock(g_children_mutex);
-            g_active_children[pid] = reaped;
+            g_children[pid] = child;
         }
 
-        auto called = std::make_shared<std::atomic_bool>(false);
-        auto func = [pid, called, reaped]() {
-            if (called->exchange(true)) {
-                return;
-            }
+        // Asked of this child rather than of its pid, which may be another process's by then.
+        auto signal_child = [pid, child](int sig) {
             std::lock_guard<std::mutex> lock(g_children_mutex);
-            if (!reaped->load()) {
-                LOGW("client dead, kill forked process");
-                kill(pid, SIGKILL);
+            if (!child->reaped) {
+                LOGW("client dead, send signal %d to forked process", sig);
+                kill(pid, sig);
             }
         };
+        auto on_output_end = [signal_child]() { signal_child(SIGKILL); };
 
-        int ptmx_in = -1;
         if (in_tty) {
-            if (out_tty) {
-                ptmx_in = fcntl(ptmx, F_DUPFD_CLOEXEC, 0);
-                if (ptmx_in == -1) ptmx_in = dup(ptmx);
-                transfer_async(stdin_read, ptmx_in);
-            } else {
-                transfer_async(stdin_read, ptmx);
-            }
+            // The end of a terminal's input is the terminal going away, which is what a hangup
+            // says. Closing this descriptor does not say it: the others keep the terminal open.
+            transfer_async(stdin_read, ptmx_in, [signal_child]() { signal_child(SIGHUP); });
         } else {
             transfer_async(stdin_read, stdin_pipe[1]);
             closeFdIfOpen(stdin_pipe[0]);
         }
 
         if (out_tty) {
-            transfer_async(ptmx, stdout_write, func);
+            transfer_async(ptmx_out, stdout_write, on_output_end);
         } else {
-            transfer_async(stdout_pipe[0], stdout_write, func);
+            transfer_async(stdout_pipe[0], stdout_write, on_output_end);
             closeFdIfOpen(stdout_pipe[1]);
-            if (ptmx != -1 && !in_tty) {
-                close(ptmx);
-                ptmx = -1;
+            if (tty) {
+                // A terminal used for input or errors only still has output: the echo of what is
+                // typed, and the errors of a client that did not ask for a pipe for them. With
+                // nobody reading it the process blocks once the terminal's buffer is full.
+                transfer_async(ptmx_out, dev_null);
             }
         }
 
         if (!err_tty) {
             transfer_async(stderr_pipe[0], stderr_write);
             closeFdIfOpen(stderr_pipe[1]);
+        } else {
+            closeFdIfOpen(stderr_write);
         }
 
-        auto result = env->NewIntArray(2);
-        if (result == nullptr) {
-            return nullptr;
-        }
-        env->SetIntArrayRegion(result, 0, 1, &pid);
-        env->SetIntArrayRegion(result, 1, 1, &ptmx);
-        return result;
+        return pid;
     } else {
         if (setsid() < 0) {
             _exit(1);
@@ -305,7 +321,7 @@ static jintArray RishHost_startHost(
             closeFdIfOpen(stderr_pipe[1]);
         }
 
-        closeFdIfOpen(pts);
+        if (pts > STDERR_FILENO) close(pts);
         closeFdIfOpen(ptmx);
         closeFdIfOpen(stdin_read);
         closeFdIfOpen(stdout_write);
@@ -320,49 +336,44 @@ static jintArray RishHost_startHost(
     }
 }
 
-static void RishHost_setWindowSize(JNIEnv *, jclass, jint ptmx, jlong size) {
-    setWindowSize(ptmx, size);
+static void RishHost_setWindowSize(JNIEnv *, jclass, jint pid, jlong size) {
+    setWindowSize(pid, size);
 }
 
 static jint RishHost_waitFor(JNIEnv *, jclass, jint pid) {
     if (pid <= 0)
         return -1;
 
-    auto mark_reaped = [pid]() {
-        std::lock_guard<std::mutex> lock(g_children_mutex);
-        auto it = g_active_children.find(pid);
-        if (it != g_active_children.end()) {
-            it->second->store(true);
-            g_active_children.erase(it);
-        }
-    };
-
-    int status;
+    int status = 0;
     int w;
     do {
         w = TEMP_FAILURE_RETRY(waitpid(pid, &status, 0));
-        if (w == -1) {
-            mark_reaped();
-            if (errno == ECHILD) {
-                return 0;
-            }
-            PLOGE("waitpid");
-            return -1;
-        }
+    } while (w != -1 && !WIFEXITED(status) && !WIFSIGNALED(status));
+    int wait_errno = errno;
 
-        if (WIFEXITED(status)) {
-            mark_reaped();
-            LOGD("exited with %d", WEXITSTATUS(status));
-            return WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            mark_reaped();
-            LOGD("killed by signal %d", WTERMSIG(status));
-            return 0;
+    {
+        std::lock_guard<std::mutex> lock(g_children_mutex);
+        auto it = g_children.find(pid);
+        if (it != g_children.end()) {
+            it->second->reaped = true;
+            closeFdIfOpen(it->second->ptmx);
+            it->second->ptmx = -1;
+            g_children.erase(it);
         }
-    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
+    }
 
-    mark_reaped();
-    return -1;
+    if (w == -1) {
+        errno = wait_errno;
+        PLOGE("waitpid");
+        return -1;
+    }
+    if (WIFSIGNALED(status)) {
+        LOGD("killed by signal %d", WTERMSIG(status));
+        // What a shell reports for a command that ended like this.
+        return 128 + WTERMSIG(status);
+    }
+    LOGD("exited with %d", WEXITSTATUS(status));
+    return WEXITSTATUS(status);
 }
 
 int rikka_rish_RishHost_registerNatives(JNIEnv *env) {
@@ -371,7 +382,7 @@ int rikka_rish_RishHost_registerNatives(JNIEnv *env) {
         return JNI_ERR;
     }
     JNINativeMethod methods[] = {
-            {"start",         "([BI[BI[BBIII)[I", (void *) RishHost_startHost},
+            {"start",         "([BI[BI[BBIII)I", (void *) RishHost_startHost},
             {"setWindowSize", "(IJ)V",            (void *) RishHost_setWindowSize},
             {"waitFor",       "(I)I",             (void *) RishHost_waitFor},
     };

@@ -17,7 +17,10 @@ public abstract class RishService {
 
     private static final String TAG = "RishService";
 
+    /** By the client's pid. An ended one stays until its exit code has been asked for. */
     private static final Map<Integer, RishHost> HOSTS = new ConcurrentHashMap<>();
+
+    private static final long EXIT_CODE_KEPT_MS = 60 * 1000;
 
     private static final boolean IS_ROOT = Os.getuid() == 0;
 
@@ -50,10 +53,13 @@ public abstract class RishService {
             env = null;
         }
 
+        // The ones whose client never came back for the exit code.
+        HOSTS.values().removeIf(old -> old.exitedLongerAgoThan(EXIT_CODE_KEPT_MS));
+
         final RishHost host = new RishHost(args, env, dir, tty, stdin, stdout, stderr);
-        HOSTS.put(callingPid, host);
-        host.setOnExit(() -> HOSTS.remove(callingPid, host));
+        // Started first: one that could not be started has no process to resize or ask about.
         host.start();
+        HOSTS.put(callingPid, host);
         Log.d(TAG, "Forked " + host.getPid());
     }
 
@@ -78,7 +84,9 @@ public abstract class RishService {
             return -1;
         }
 
-        return host.getExitCode();
+        int exitCode = host.getExitCode();
+        HOSTS.remove(callingPid, host);
+        return exitCode;
     }
 
     public abstract void enforceCallingPermission(String func);

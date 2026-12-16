@@ -35,7 +35,10 @@ static jbyte RishTerminal_prepare(JNIEnv *, jclass) {
     jbyte atty = 0;
     if (isatty(STDIN_FILENO)) atty |= ATTY_IN;
     if (isatty(STDOUT_FILENO)) atty |= ATTY_OUT;
-    if (isatty(STDERR_FILENO)) atty |= ATTY_ERR;
+    // Only together with the output: what the remote terminal prints comes back through the pipe
+    // for the output, so errors on a terminal of their own need a pipe of their own, or they are
+    // never shown ("rish -c command > file").
+    if ((atty & ATTY_OUT) && isatty(STDERR_FILENO)) atty |= ATTY_ERR;
 
     LOGD("istty stdin %d stdout %d stderr %d", (atty & ATTY_IN) ? 1 : 0, (atty & ATTY_OUT) ? 1 : 0,
          (atty & ATTY_ERR) ? 1 : 0);
@@ -105,7 +108,7 @@ static jlong RishTerminal_waitForWindowSizeChange(JNIEnv *, jclass, jint fd) {
     int sig = 0;
     if (sigwait(&winch, &sig) != 0) {
         PLOGE("sigwait SIGWINCH");
-        return 0;
+        return -1;
     }
 
     return (jlong) getWindowSize(fd);

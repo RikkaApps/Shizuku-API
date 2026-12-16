@@ -1,11 +1,23 @@
 package rikka.rish;
 
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class RishHost {
 
     private static final String TAG = "RishHost";
+
+    /** Of a process that ended in a way nobody could tell. */
+    private static final int EXIT_CODE_UNKNOWN = 255;
+
+    private static final long NOT_EXITED = -1;
+
+    /** How long to wait for a process that has closed its output to actually end. */
+    private static final long EXIT_TIMEOUT_MS = 10 * 1000;
 
     // libcore/ojluni/src/main/java/java/lang/ProcessImpl.java
 
@@ -58,10 +70,10 @@ public class RishHost {
     private final int stdin;
     private final int stdout;
     private final int stderr;
-    private int pid;
-    private int ptmx;
-    private volatile int exitCode = Integer.MAX_VALUE;
-    private volatile Runnable onExit;
+    private volatile int pid = -1;
+    private volatile int exitCode = EXIT_CODE_UNKNOWN;
+    private volatile long exitedAt = NOT_EXITED;
+    private final CountDownLatch exited = new CountDownLatch(1);
 
     public RishHost(
             String[] args, String[] env, String dir,
@@ -77,10 +89,6 @@ public class RishHost {
         this.stderr = detachFd(stderr);
     }
 
-    public void setOnExit(Runnable onExit) {
-        this.onExit = onExit;
-    }
-
     /**
      * Fork and execute, start transfer threads.
      */
@@ -92,51 +100,66 @@ public class RishHost {
         byte[] envBlock = createCBytesForStringArray(env);
         byte[] dirBlock = createCBytesForString(dir);
 
-        int[] result = start(
+        pid = start(
                 argBlock, args.length,
                 envBlock, env != null ? env.length : -1,
                 dirBlock,
                 tty, stdin, stdout, stderr);
-        if (result == null || result.length < 2) {
+        if (pid <= 0) {
             throw new IllegalStateException("Unable to start rish host");
         }
 
-        pid = result[0];
-        ptmx = result[1];
-
         new Thread(() -> {
             try {
-                exitCode = waitFor(pid);
+                int code = waitFor(pid);
+                exitCode = code >= 0 ? code : EXIT_CODE_UNKNOWN;
             } finally {
-                Runnable callback = onExit;
-                if (callback != null) {
-                    callback.run();
-                }
+                exitedAt = SystemClock.elapsedRealtime();
+                exited.countDown();
             }
-        }).start();
+        }, "rish-wait-" + pid).start();
     }
 
     public int getPid() {
         return pid;
     }
 
+    /** Whether the process ended more than [ms] milliseconds ago. */
+    boolean exitedLongerAgoThan(long ms) {
+        long at = exitedAt;
+        return at != NOT_EXITED && SystemClock.elapsedRealtime() - at > ms;
+    }
+
+    /**
+     * The exit code of the process.
+     *
+     * The client asks as soon as the output has ended, which is a moment before the process has
+     * been waited for, so this waits for that.
+     */
     public int getExitCode() {
+        try {
+            if (!exited.await(EXIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "Process " + pid + " has not exited yet");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         return exitCode;
     }
 
     public void setWindowSize(long size) {
         Log.d(TAG, "setWindowSize");
 
-        setWindowSize(ptmx, size);
+        setWindowSize(pid, size);
     }
 
-    private static native int[] start(
+    private static native int start(
             byte[] argBlock, int argc,
             byte[] envBlock, int envc,
             byte[] dirBlock,
             byte tty, int stdin, int stdout, int stderr);
 
-    private static native void setWindowSize(int ptmx, long size);
+    private static native void setWindowSize(int pid, long size);
 
     private static native int waitFor(int pid);
 }
