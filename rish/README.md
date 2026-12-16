@@ -29,7 +29,7 @@ This is what will be executed at remote:
 If you want to use other shells rather than `/system/bin/sh`, use `rish exec /path/to/other/shell`.
 
 ## Options
-
+adb shell /data/app/~~WvKAQlMzxU0OmeokIFW-gw==/moe.shizuku.privileged.api-Sj4QdhhJTMGTdbqR8Ug_xg==/lib/arm64/libshizuku.so
 Since `rish` passes arguments directly to the remote, `rish` uses environment variable for options.
 
 ### RISH_PRESERVE_ENV
