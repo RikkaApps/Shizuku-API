@@ -57,6 +57,9 @@ class ShizukuServiceConnection extends IShizukuServiceConnection.Stub {
             snapshot = new HashSet<>(connections);
             oldBinder = this.binder;
             this.binder = binder;
+            // A connection that was bound again after its service died: the death of this
+            // service has to be reported too.
+            dead = false;
         }
         MAIN_HANDLER.post(() -> {
             for (ServiceConnection conn : snapshot) {
@@ -95,6 +98,10 @@ class ShizukuServiceConnection extends IShizukuServiceConnection.Stub {
             snapshot = new HashSet<>(connections);
             connections.clear();
         }
+        // Out of the cache now and not after the callbacks: a bind from onServiceDisconnected, the
+        // usual way to reconnect, would otherwise get this dead connection back, and the death
+        // of the service it then connects would never be reported.
+        ShizukuServiceConnections.remove(this);
         if (oldBinder != null) {
             try {
                 oldBinder.unlinkToDeath(deathRecipient, 0);
@@ -106,7 +113,6 @@ class ShizukuServiceConnection extends IShizukuServiceConnection.Stub {
             for (ServiceConnection conn : snapshot) {
                 conn.onServiceDisconnected(componentName);
             }
-            ShizukuServiceConnections.remove(this);
         });
     }
 }
