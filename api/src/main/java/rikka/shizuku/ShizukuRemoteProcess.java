@@ -33,7 +33,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     private InputStream is;
     private InputStream es;
 
-    private IBinder.DeathRecipient deathRecipient;
+    private volatile IBinder.DeathRecipient deathRecipient;
 
     ShizukuRemoteProcess(IRemoteProcess remote) {
         this.remote = remote;
@@ -54,6 +54,19 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
         } catch (RemoteException e) {
             Log.e(TAG, "linkToDeath", e);
             CACHE.remove(this);
+        }
+    }
+
+    /** Takes this out of the cache, and stops watching for the remote's death, now done with. */
+    private void release() {
+        CACHE.remove(this);
+        IBinder.DeathRecipient recipient = deathRecipient;
+        if (recipient != null) {
+            deathRecipient = null;
+            try {
+                remote.asBinder().unlinkToDeath(recipient, 0);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -112,7 +125,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
                 sleep = Math.min(sleep * 2, POLL_MAX_MS);
             }
             int code = remote.exitValue();
-            CACHE.remove(this);
+            release();
             return code;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
@@ -130,7 +143,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     @Override
     public void destroy() {
-        CACHE.remove(this);
+        release();
         try {
             remote.destroy();
         } catch (DeadObjectException e) {
@@ -164,7 +177,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
                 Thread.sleep(Math.min(sleep, left));
                 sleep = Math.min(sleep * 2, POLL_MAX_MS);
             }
-            CACHE.remove(this);
+            release();
             return true;
         } catch (RemoteException e) {
             throw new RuntimeException(e);

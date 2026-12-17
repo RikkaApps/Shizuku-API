@@ -159,9 +159,16 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         }
     }
 
+    /**
+     * The exit value, once the process has ended. The owner's death is not watched for anymore
+     * then: clients that poll alive() and exitValue() instead of waiting never called what let
+     * it go, and the owner's binder kept this holder and its process for as long as the app ran.
+     */
     @Override
     public int exitValue() {
-        return process.exitValue();
+        int value = process.exitValue();
+        unlinkDeath();
+        return value;
     }
 
     public int getOwnerUid() {
