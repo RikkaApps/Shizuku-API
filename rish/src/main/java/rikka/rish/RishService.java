@@ -14,7 +14,9 @@ import java.util.Map;
 import java.util.List;
 import java.util.Iterator;
 import java.util.ArrayList;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public abstract class RishService {
 
@@ -22,6 +24,19 @@ public abstract class RishService {
 
     /** By the client's pid. An ended one stays until its exit code has been asked for. */
     private static final Map<Integer, RishHost> HOSTS = new ConcurrentHashMap<>();
+
+    /**
+     * Every session still running, whoever opened it. [HOSTS] keeps only the last one of each
+     * pid, which is all the window size and exit code are asked by, so a revoke ends these.
+     */
+    private static final Set<RishHost> RUNNING = ConcurrentHashMap.newKeySet();
+
+    /**
+     * How many binder threads may wait for an exit code at once: each waits up to ten seconds,
+     * and the server has few of them for every client.
+     */
+    private static final int MAX_EXIT_CODE_WAITS = 6;
+    private static final AtomicInteger EXIT_CODE_WAITS = new AtomicInteger();
 
     private static final long EXIT_CODE_KEPT_MS = 60 * 1000;
 
@@ -58,11 +73,13 @@ public abstract class RishService {
 
         // The ones whose client never came back for the exit code.
         HOSTS.values().removeIf(old -> old.exitedLongerAgoThan(EXIT_CODE_KEPT_MS));
+        RUNNING.removeIf(old -> !old.isRunning());
 
         final RishHost host = new RishHost(args, onCreateEnv(env, Binder.getCallingUid()), dir, tty, stdin, stdout, stderr);
         host.ownerUid = Binder.getCallingUid();
         // Started first: one that could not be started has no process to resize or ask about.
         host.start();
+        RUNNING.add(host);
         HOSTS.put(callingPid, host);
         Log.d(TAG, "Forked " + host.getPid());
     }
@@ -88,7 +105,20 @@ public abstract class RishService {
             return -1;
         }
 
-        int exitCode = host.getExitCode();
+        int exitCode;
+        if (host.hasExited()) {
+            exitCode = host.getExitCode();
+        } else {
+            if (EXIT_CODE_WAITS.incrementAndGet() > MAX_EXIT_CODE_WAITS) {
+                EXIT_CODE_WAITS.decrementAndGet();
+                throw new IllegalStateException("Too many waits for an exit code at once");
+            }
+            try {
+                exitCode = host.getExitCode();
+            } finally {
+                EXIT_CODE_WAITS.decrementAndGet();
+            }
+        }
         HOSTS.remove(callingPid, host);
         return exitCode;
     }
@@ -100,11 +130,21 @@ public abstract class RishService {
      */
     public List<Integer> takeRunningPidsOfUid(int uid) {
         List<Integer> pids = new ArrayList<>();
+        Iterator<RishHost> running = RUNNING.iterator();
+        while (running.hasNext()) {
+            RishHost host = running.next();
+            if (host.ownerUid == uid) {
+                if (host.isRunning()) {
+                    pids.add(host.getPid());
+                }
+                running.remove();
+            }
+        }
         Iterator<Map.Entry<Integer, RishHost>> it = HOSTS.entrySet().iterator();
         while (it.hasNext()) {
             RishHost host = it.next().getValue();
             if (host.ownerUid == uid) {
-                if (host.isRunning()) {
+                if (host.isRunning() && !pids.contains(host.getPid())) {
                     pids.add(host.getPid());
                 }
                 it.remove();

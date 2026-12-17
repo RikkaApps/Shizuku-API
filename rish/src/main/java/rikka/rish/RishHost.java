@@ -21,18 +21,24 @@ public class RishHost {
 
     // libcore/ojluni/src/main/java/java/lang/ProcessImpl.java
 
+    /** The most the arguments or the environment may take: far more than a command line needs. */
+    private static final int MAX_BLOCK_BYTES = 1024 * 1024;
+
     private static byte[] createCBytesForStringArray(String[] array) {
         if (array == null) {
             return null;
         }
 
         byte[][] bytes = new byte[array.length][];
-        int count = bytes.length; // For added NUL bytes
+        long count = bytes.length; // For added NUL bytes
         for (int i = 0; i < bytes.length; i++) {
             bytes[i] = array[i] != null ? array[i].getBytes() : new byte[0];
             count += bytes[i].length;
+            if (count > MAX_BLOCK_BYTES) {
+                throw new IllegalArgumentException("Arguments or environment too large");
+            }
         }
-        byte[] block = new byte[count];
+        byte[] block = new byte[(int) count];
         int i = 0;
         for (byte[] arg : bytes) {
             System.arraycopy(arg, 0, block, i, arg.length);
@@ -67,9 +73,10 @@ public class RishHost {
     private final String[] env;
     private final String dir;
     private final byte tty;
-    private final int stdin;
-    private final int stdout;
-    private final int stderr;
+    // Kept until start() hands them to the native code, so they are closed on any failure first.
+    private final ParcelFileDescriptor stdin;
+    private final ParcelFileDescriptor stdout;
+    private final ParcelFileDescriptor stderr;
     private volatile int pid = -1;
     private volatile int exitCode = EXIT_CODE_UNKNOWN;
     private volatile long exitedAt = NOT_EXITED;
@@ -84,9 +91,18 @@ public class RishHost {
         this.env = env;
         this.dir = dir;
         this.tty = tty;
-        this.stdin = detachFd(stdin);
-        this.stdout = detachFd(stdout);
-        this.stderr = detachFd(stderr);
+        this.stdin = stdin;
+        this.stdout = stdout;
+        this.stderr = stderr;
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor pfd) {
+        if (pfd != null) {
+            try {
+                pfd.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /**
@@ -96,15 +112,26 @@ public class RishHost {
         Log.d(TAG, "start");
 
 
-        byte[] argBlock = createCBytesForStringArray(args);
-        byte[] envBlock = createCBytesForStringArray(env);
-        byte[] dirBlock = createCBytesForString(dir);
+        byte[] argBlock;
+        byte[] envBlock;
+        byte[] dirBlock;
+        try {
+            argBlock = createCBytesForStringArray(args);
+            envBlock = createCBytesForStringArray(env);
+            dirBlock = createCBytesForString(dir);
+        } catch (Throwable tr) {
+            closeQuietly(stdin);
+            closeQuietly(stdout);
+            closeQuietly(stderr);
+            throw tr;
+        }
 
+        // From here the native code owns the descriptors, and closes them if it fails.
         pid = start(
                 argBlock, args.length,
                 envBlock, env != null ? env.length : -1,
                 dirBlock,
-                tty, stdin, stdout, stderr);
+                tty, detachFd(stdin), detachFd(stdout), detachFd(stderr));
         if (pid <= 0) {
             throw new IllegalStateException("Unable to start rish host");
         }
@@ -130,6 +157,11 @@ public class RishHost {
     /** Whether the process has not ended yet, so its pid is still its own. */
     boolean isRunning() {
         return pid > 0 && exitedAt == NOT_EXITED;
+    }
+
+    /** Whether the process has ended and been waited for, so its exit code is known. */
+    boolean hasExited() {
+        return exitedAt != NOT_EXITED;
     }
 
     /** Whether the process ended more than [ms] milliseconds ago. */
