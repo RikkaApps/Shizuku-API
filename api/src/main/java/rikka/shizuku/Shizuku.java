@@ -66,6 +66,8 @@ public class Shizuku {
         @Override
         public void dispatchRequestPermissionResult(int requestCode, Bundle data) {
             boolean allowed = data.getBoolean(REQUEST_PERMISSION_REPLY_ALLOWED, false);
+            permissionGranted = allowed;
+            if (allowed) shouldShowRequestPermissionRationale = false;
             scheduleRequestPermissionResultListener(requestCode, allowed ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED);
         }
 
@@ -929,7 +931,8 @@ public class Shizuku {
      * @since Added from version 11
      */
     public static int checkSelfPermission() {
-        if (permissionGranted) return PackageManager.PERMISSION_GRANTED;
+        // Asked each time: the user can allow or deny this app in the manager while it runs, and
+        // a value kept from before said so until the app was restarted.
         try {
             permissionGranted = requireService().checkSelfPermission();
         } catch (RemoteException e) {
@@ -944,8 +947,8 @@ public class Shizuku {
      * @since Added from version 11
      */
     public static boolean shouldShowRequestPermissionRationale() {
-        if (permissionGranted) return false;
-        if (shouldShowRequestPermissionRationale) return true;
+        // Asked each time, like checkSelfPermission: an app allowed since in the manager was told
+        // forever to explain why it asks.
         try {
             shouldShowRequestPermissionRationale = requireService().shouldShowRequestPermissionRationale();
         } catch (RemoteException e) {

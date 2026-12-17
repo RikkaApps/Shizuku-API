@@ -40,6 +40,12 @@ public class SystemServiceHelper {
      */
     public static IBinder getSystemService(@NonNull String name) {
         IBinder binder = SYSTEM_SERVICE_CACHE.get(name);
+        // A service that died since, and was started again, has another binder: the one kept would
+        // fail every call until the app is restarted.
+        if (binder != null && !binder.isBinderAlive()) {
+            SYSTEM_SERVICE_CACHE.remove(name, binder);
+            binder = null;
+        }
         if (binder == null) {
             if (getService == null) {
                 return null;
