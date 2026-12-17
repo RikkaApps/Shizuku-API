@@ -54,6 +54,9 @@ public abstract class UserServiceRecord {
     /** The pid of the process started for it, which alone may attach; -1 when not known. */
     public volatile int startedPid = -1;
 
+    /** The process started for it, ended with the record if it never attached. */
+    public volatile java.lang.Process startedProcess;
+
     /** How long a service has to exit by itself once it is asked to. */
     private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;
@@ -159,6 +162,15 @@ public abstract class UserServiceRecord {
         return !daemon && callbacks.getRegisteredCallbackCount() == 0;
     }
 
+    private static boolean isRunning(java.lang.Process process) {
+        try {
+            process.exitValue();
+            return false;
+        } catch (IllegalThreadStateException e) {
+            return true;
+        }
+    }
+
     protected void removeSelfIfUnused() {
         if (isUnused()) {
             removeSelf();
@@ -175,6 +187,20 @@ public abstract class UserServiceRecord {
 
         if (service != null) {
             service.unlinkToDeath(deathRecipient, 0);
+        }
+
+        java.lang.Process process = startedProcess;
+        startedProcess = null;
+        if (service == null && process != null && isRunning(process)) {
+            // Started and never attached: hung in the app's code, or the record went away first
+            // (a timeout, a revoke, the app asking to remove it). Nothing would ever stop it, and
+            // it runs with the server's privileges. Its pid is still its own while the process
+            // has not been seen to end.
+            LOGGER.w("Service record %s never attached; ending its process %d", logId(), startedPid);
+            if (startedPid > 0) {
+                ProcessTree.kill(startedPid);
+            }
+            process.destroy();
         }
 
         if (service != null && service.pingBinder()) {

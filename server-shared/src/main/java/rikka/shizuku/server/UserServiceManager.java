@@ -267,6 +267,7 @@ public abstract class UserServiceManager {
                     .redirectError(devNull)
                     .start();
             record.startedPid = pidOf(process);
+            record.startedProcess = process;
             // The token goes through the process's input, read once and closed: on its command
             // line, any process could read it from /proc while the service was starting, and
             // attach its own binder in its place.
@@ -364,6 +365,7 @@ public abstract class UserServiceManager {
             } else {
                 LOGGER.v("Received binder for service record %s", entry.getValue().logId());
                 entry.getValue().pid = options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1);
+                entry.getValue().startedProcess = null;
                 entry.getValue().setBinder(binder);
             }
         }
