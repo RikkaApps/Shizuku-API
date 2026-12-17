@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <unordered_map>
 #include <vector>
 #include "logging.h"
@@ -30,10 +31,14 @@
 struct Child {
     bool reaped = false;
     int ptmx = -1;
+    /** Signals being sent to its session now: it is not reaped until they are done. */
+    int signalling = 0;
 };
 
 /** Guards the map and everything in it. */
 static std::mutex g_children_mutex;
+/** Told when a child's signalling ends. */
+static std::condition_variable g_children_cv;
 static std::unordered_map<pid_t, std::shared_ptr<Child>> g_children;
 
 static int setWindowSize(pid_t pid, jlong size) {
@@ -90,10 +95,12 @@ static bool isCStringWithin(const char *buf, jsize len) {
  * in a group per job. Signalling the shell alone left those running after the client was gone.
  */
 static void killSession(pid_t sid, int sig) {
+    // The process itself too, which may not have made its session yet: until it has, the group
+    // and the session are its parent's, and nothing below finds it.
+    kill(sid, sig);
     kill(-sid, sig);
     DIR *dir = opendir("/proc");
     if (!dir) {
-        kill(sid, sig);
         return;
     }
     while (dirent *entry = readdir(dir)) {
@@ -275,12 +282,24 @@ static jint RishHost_startHost(
         }
 
         // Asked of this child rather than of its pid, which may be another process's by then.
+        // Its pid is not reaped while this runs (see RishHost_waitFor), so it can't be another's,
+        // and the lock is not held over the look through /proc, which would hold up every other
+        // session.
         auto signal_child = [pid, child](int sig) {
-            std::lock_guard<std::mutex> lock(g_children_mutex);
-            if (!child->reaped) {
-                LOGW("client dead, send signal %d to forked process", sig);
-                killSession(pid, sig);
+            {
+                std::lock_guard<std::mutex> lock(g_children_mutex);
+                if (child->reaped) {
+                    return;
+                }
+                child->signalling++;
             }
+            LOGW("client dead, send signal %d to forked process", sig);
+            killSession(pid, sig);
+            {
+                std::lock_guard<std::mutex> lock(g_children_mutex);
+                child->signalling--;
+            }
+            g_children_cv.notify_all();
         };
         auto on_output_end = [signal_child]() { signal_child(SIGKILL); };
 
@@ -383,22 +402,31 @@ static jint RishHost_waitFor(JNIEnv *, jclass, jint pid) {
     if (pid <= 0)
         return -1;
 
-    int status = 0;
-    int w;
-    do {
-        w = TEMP_FAILURE_RETRY(waitpid(pid, &status, 0));
-    } while (w != -1 && !WIFEXITED(status) && !WIFSIGNALED(status));
+    // Waited for without being reaped first: once reaped, its pid may be given to another
+    // process, and a signal meant for it would reach that one. It is marked as ended, and the
+    // signals being sent to it are let finish, before it is reaped.
+    siginfo_t info{};
+    int r = TEMP_FAILURE_RETRY(waitid(P_PID, (id_t) pid, &info, WEXITED | WNOWAIT));
     int wait_errno = errno;
 
     {
-        std::lock_guard<std::mutex> lock(g_children_mutex);
+        std::unique_lock<std::mutex> lock(g_children_mutex);
         auto it = g_children.find(pid);
         if (it != g_children.end()) {
-            it->second->reaped = true;
-            closeFdIfOpen(it->second->ptmx);
-            it->second->ptmx = -1;
-            g_children.erase(it);
+            auto child = it->second;
+            child->reaped = true;
+            g_children_cv.wait(lock, [&child]() { return child->signalling == 0; });
+            closeFdIfOpen(child->ptmx);
+            child->ptmx = -1;
+            g_children.erase(pid);
         }
+    }
+
+    int status = 0;
+    int w = -1;
+    if (r == 0) {
+        w = TEMP_FAILURE_RETRY(waitpid(pid, &status, 0));
+        wait_errno = errno;
     }
 
     if (w == -1) {
