@@ -231,7 +231,7 @@ public class ShizukuProvider extends ContentProvider {
         Bundle reply = new Bundle();
         switch (method) {
             case METHOD_SEND_BINDER: {
-                handleSendBinder(extras);
+                handleSendBinder(extras, callingUid);
                 break;
             }
             case METHOD_GET_BINDER: {
@@ -244,8 +244,14 @@ public class ShizukuProvider extends ContentProvider {
         return reply;
     }
 
-    private void handleSendBinder(@NonNull Bundle extras) {
-        if (Shizuku.pingBinder()) {
+    /** Who sent the binder held now, for [handleSendBinder]. */
+    private static volatile int sBinderSenderUid = -1;
+
+    private void handleSendBinder(@NonNull Bundle extras, int callingUid) {
+        // A living binder is kept, except one sent by another uid than root's when root sends
+        // one: shell and system may call here too, and the first binder sent was the one taken,
+        // so a process of theirs that sent one before a root server did kept the real one out.
+        if (Shizuku.pingBinder() && !(callingUid == 0 && sBinderSenderUid != 0)) {
             Log.d(TAG, "sendBinder is called when already a living binder");
             return;
         }
@@ -253,6 +259,7 @@ public class ShizukuProvider extends ContentProvider {
         BinderContainer container = extras.getParcelable(EXTRA_BINDER);
         if (container != null && container.binder != null) {
             Log.d(TAG, "binder received");
+            sBinderSenderUid = callingUid;
 
             Shizuku.onBinderReceived(container.binder, getContext().getPackageName());
 
