@@ -255,7 +255,19 @@ public class ShizukuProvider extends ContentProvider {
     /** Who sent the binder held now, for [handleSendBinder]. */
     private static volatile int sBinderSenderUid = -1;
 
+    /**
+     * One binder sent at a time: two at once, from shell and root, both passed the check below
+     * and the second one taken could be shell's, recorded as root's.
+     */
+    private static final Object SEND_BINDER_LOCK = new Object();
+
     private void handleSendBinder(@NonNull Bundle extras, int callingUid) {
+        synchronized (SEND_BINDER_LOCK) {
+            handleSendBinderLocked(extras, callingUid);
+        }
+    }
+
+    private void handleSendBinderLocked(@NonNull Bundle extras, int callingUid) {
         // A living binder is kept, except one sent by another uid than root's when root sends
         // one: shell may call here too, and the first binder sent was the one taken, so a
         // process of shell's that sent one before a root server did kept the real one out.
@@ -267,9 +279,13 @@ public class ShizukuProvider extends ContentProvider {
         BinderContainer container = extras.getParcelable(EXTRA_BINDER);
         if (container != null && container.binder != null) {
             Log.d(TAG, "binder received");
-            sBinderSenderUid = callingUid;
 
-            Shizuku.onBinderReceived(container.binder, getContext().getPackageName());
+            // Recorded, and passed on, only once taken: a dead binder sent by root was not
+            // taken, and recorded as root's, it kept out the next binder root sent.
+            if (!Shizuku.onBinderReceived(container.binder, getContext().getPackageName())) {
+                return;
+            }
+            sBinderSenderUid = callingUid;
 
             if (enableMultiProcess) {
                 Log.d(TAG, "broadcast binder");
