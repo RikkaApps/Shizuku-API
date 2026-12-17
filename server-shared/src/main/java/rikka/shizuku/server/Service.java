@@ -162,6 +162,12 @@ public abstract class Service<
         if (targetBinder == null) {
             throw new RemoteException("target binder is null");
         }
+        // A binder of this process comes back as the object itself, and a call to it would run
+        // here as the server, past every check on who calls: forwarding is for other processes.
+        if (targetBinder instanceof Binder) {
+            LOGGER.w("transactRemote to a binder of the server itself refused, from uid=%d pid=%d", callingUid, callingPid);
+            throw new SecurityException("Cannot forward a transaction to a binder of the server itself");
+        }
 
         Parcel newData = Parcel.obtain();
         try {
