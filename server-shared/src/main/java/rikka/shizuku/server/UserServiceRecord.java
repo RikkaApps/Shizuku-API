@@ -51,6 +51,9 @@ public abstract class UserServiceRecord {
     /** The pid of the service process, or -1 when it was not sent. */
     public volatile int pid = -1;
 
+    /** The pid of the process started for it, which alone may attach; -1 when not known. */
+    public volatile int startedPid = -1;
+
     /** How long a service has to exit by itself once it is asked to. */
     private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;

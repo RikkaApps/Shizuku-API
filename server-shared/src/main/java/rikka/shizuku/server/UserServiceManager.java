@@ -254,37 +254,54 @@ public abstract class UserServiceManager {
 
         LOGGER.v("Starting process for service record %s (%s)...", key, record.logId());
 
-        int exitCode;
+        java.lang.Process process = null;
         try {
             // Inside the try: what it throws would otherwise end the whole server, since nothing
             // catches it on the executor's thread.
-            String cmd = getUserServiceStartCmd(record, key, token, packageName, classname, processNameSuffix, callingUid, use32Bits && AbiUtil.has32Bit(), debug);
+            ProcessBuilder builder = newUserServiceProcess(record, key, packageName, classname, processNameSuffix, callingUid, use32Bits && AbiUtil.has32Bit(), debug);
             File devNull = new File("/dev/null");
-            ProcessBuilder builder = new ProcessBuilder("sh");
             // Marked with its app, as every process started for one (see ProcessTree.OWNER_ENV).
             builder.environment().put(ProcessTree.OWNER_ENV, String.valueOf(callingUid));
-            java.lang.Process process = builder
+            process = builder
                     .redirectOutput(devNull)
                     .redirectError(devNull)
                     .start();
-            OutputStream os = process.getOutputStream();
-            os.write(cmd.getBytes());
-            os.flush();
-            os.close();
-
-            exitCode = process.waitFor();
-            if (exitCode != 0) {
-                throw new IllegalStateException("sh exited with " + exitCode);
+            record.startedPid = pidOf(process);
+            // The token goes through the process's input, read once and closed: on its command
+            // line, any process could read it from /proc while the service was starting, and
+            // attach its own binder in its place.
+            try (OutputStream os = process.getOutputStream()) {
+                os.write((token + "\n").getBytes());
             }
         } catch (Throwable e) {
+            if (process != null) {
+                process.destroy();
+            }
             LOGGER.w(e, "Failed to start user service %s (%s)", key, record.logId());
             record.removeSelf();
         }
     }
 
-    public abstract String getUserServiceStartCmd(
-            UserServiceRecord record, String key, String token, String packageName,
+    /**
+     * The service's process, run as it is, with no shell in between: what it is given is its
+     * arguments as they are, never a command line to be parsed. Without the token, which
+     * [startUserService] writes to the process's input.
+     */
+    public abstract ProcessBuilder newUserServiceProcess(
+            UserServiceRecord record, String key, String packageName,
             String classname, String processNameSuffix, int callingUid, boolean use32Bits, boolean debug);
+
+    /** The pid of [process], or -1 when it can't be read. */
+    private static int pidOf(java.lang.Process process) {
+        try {
+            java.lang.reflect.Field field = process.getClass().getDeclaredField("pid");
+            field.setAccessible(true);
+            return field.getInt(process);
+        } catch (Throwable tr) {
+            LOGGER.w(tr, "pid of %s", process);
+            return -1;
+        }
+    }
 
     private void destroyOrphanBinder(IBinder binder, int pid) {
         if (binder == null || !binder.pingBinder()) {
@@ -324,6 +341,7 @@ public abstract class UserServiceManager {
 
         boolean orphan = false;
         boolean replay = false;
+        boolean wrongPid = false;
         synchronized (this) {
             Map.Entry<String, UserServiceRecord> entry = null;
             for (Map.Entry<String, UserServiceRecord> e : userServiceRecords.entrySet()) {
@@ -338,11 +356,21 @@ public abstract class UserServiceManager {
                 // A token is good for one attach, that of the process started for it. Taken
                 // again, the binder its app is connected to would be replaced by the caller's.
                 replay = true;
+            } else if (entry.getValue().startedPid > 0
+                    && options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1) != entry.getValue().startedPid) {
+                // Only from the process started for it: one that got the token some other way
+                // is not the service.
+                wrongPid = true;
             } else {
                 LOGGER.v("Received binder for service record %s", entry.getValue().logId());
                 entry.getValue().pid = options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1);
                 entry.getValue().setBinder(binder);
             }
+        }
+        if (wrongPid) {
+            LOGGER.w("Received binder for a service record from pid %d, not the one started for it, refused",
+                    options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1));
+            throw new SecurityException("Not the process started for this user service");
         }
         if (replay) {
             LOGGER.w("Received a second binder for a service record that has one, refused");
