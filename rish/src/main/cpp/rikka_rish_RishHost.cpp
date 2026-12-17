@@ -212,9 +212,9 @@ static jint RishHost_startHost(
         return fail(kIllegalArgument, "Malformed dirBlock");
     }
 
-    for (int i = 0; i < argc + 1; ++i) {
-        LOGD("arg%d=%s", i, argv[i]);
-    }
+    // Not the arguments themselves: they may hold anything typed into the terminal, passwords
+    // among them, and the log is read by more than the server.
+    LOGD("starting %s with %d argument(s)", argc > 0 && argv[0] != nullptr ? argv[0] : "(null)", argc);
 
     setCloexec(stdin_read);
     setCloexec(stdout_write);

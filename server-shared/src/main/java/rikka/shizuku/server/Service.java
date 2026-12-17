@@ -330,7 +330,11 @@ public abstract class Service<
     public final IRemoteProcess newProcess(String[] cmd, String[] env, String dir) {
         enforceCallingPermission("newProcess");
 
-        LOGGER.d("newProcess: uid=%d, cmd=%s, env=%s, dir=%s", Binder.getCallingUid(), Arrays.toString(cmd), Arrays.toString(env), dir);
+        // The command's name only: its arguments and environment may hold anything the app passes,
+        // passwords and tokens among them, and the log is read by more than the server.
+        LOGGER.d("newProcess: uid=%d, cmd=%s (%d args), %d env, dir=%s", Binder.getCallingUid(),
+                cmd != null && cmd.length > 0 ? cmd[0] : null, cmd != null ? cmd.length : 0,
+                env != null ? env.length : 0, dir);
 
         int callingUid = Binder.getCallingUid();
         java.lang.Process process;
