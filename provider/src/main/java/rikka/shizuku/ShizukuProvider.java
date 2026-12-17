@@ -212,8 +212,16 @@ public class ShizukuProvider extends ContentProvider {
     @Nullable
     @Override
     public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
+        // Each method from those that use it only: the binder is sent by the server, which
+        // runs as root or shell, and asked for by this app's other processes. Any of them could
+        // call either before, so a system app could send a binder of its own, and shell could
+        // take a root server's binder from any app.
         int callingUid = Binder.getCallingUid();
-        if (callingUid != Process.myUid() && callingUid != 0 && callingUid != 1000 && callingUid != 2000) {
+        if (METHOD_SEND_BINDER.equals(method)) {
+            if (callingUid != 0 && callingUid != 2000) {
+                throw new SecurityException("Unauthorized caller uid " + callingUid);
+            }
+        } else if (callingUid != Process.myUid()) {
             throw new SecurityException("Unauthorized caller uid " + callingUid);
         }
 
@@ -249,8 +257,8 @@ public class ShizukuProvider extends ContentProvider {
 
     private void handleSendBinder(@NonNull Bundle extras, int callingUid) {
         // A living binder is kept, except one sent by another uid than root's when root sends
-        // one: shell and system may call here too, and the first binder sent was the one taken,
-        // so a process of theirs that sent one before a root server did kept the real one out.
+        // one: shell may call here too, and the first binder sent was the one taken, so a
+        // process of shell's that sent one before a root server did kept the real one out.
         if (Shizuku.pingBinder() && !(callingUid == 0 && sBinderSenderUid != 0)) {
             Log.d(TAG, "sendBinder is called when already a living binder");
             return;
