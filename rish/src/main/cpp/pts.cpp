@@ -6,6 +6,7 @@
 #include <android/log.h>
 #include <pthread.h>
 #include <sys/sendfile.h>
+#include <poll.h>
 #include <functional>
 #include "logging.h"
 
@@ -67,7 +68,30 @@ void transfer(int in, int out, bool close_in, bool close_out, const std::functio
     char buf[8192];
     int len;
     bool write_error = false;
-    while ((len = TEMP_FAILURE_RETRY(read(in, buf, 8192))) > 0) {
+    while (true) {
+        if (on_write_error) {
+            // Waits for output and for the client's side at once: a write alone finds out that
+            // the client is gone, and a command that prints nothing would never be written for,
+            // and would run on after its client was killed. The write end of a pipe reports an
+            // error once nothing can read it.
+            struct pollfd fds[2] = {{in, POLLIN, 0}, {out, 0, 0}};
+            int n = TEMP_FAILURE_RETRY(poll(fds, 2, -1));
+            if (n < 0) {
+                PLOGE("poll");
+                break;
+            }
+            if (fds[1].revents & (POLLERR | POLLNVAL)) {
+                write_error = true;
+                break;
+            }
+            if (fds[0].revents == 0) {
+                continue;
+            }
+        }
+        len = TEMP_FAILURE_RETRY(read(in, buf, 8192));
+        if (len <= 0) {
+            break;
+        }
         if (write_full(out, buf, len) == -1) {
             write_error = true;
             break;

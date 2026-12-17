@@ -135,7 +135,12 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     @Override
     public int exitValue() {
         try {
-            return remote.exitValue();
+            // Throws while the process runs. Ended, it is done with: an app that asks alive() and
+            // exitValue() rather than waiting would otherwise leave it in the cache for good,
+            // with the server's side of it.
+            int code = remote.exitValue();
+            release();
+            return code;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -156,8 +161,13 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     public boolean alive() {
         try {
-            return remote.alive();
+            boolean alive = remote.alive();
+            if (!alive) {
+                release();
+            }
+            return alive;
         } catch (DeadObjectException e) {
+            release();
             return false;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
