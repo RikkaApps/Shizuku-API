@@ -51,9 +51,17 @@ public abstract class UserServiceManager {
     public UserServiceManager() {
     }
 
+    /**
+     * The package, or null. A server whose platform changed the call (Android 17) looks it up
+     * here with its own way of asking.
+     */
+    @SuppressLint("UnsafeOptInUsageError")
+    protected PackageInfo getPackageInfo(String packageName, long flags, int userId) {
+        return PackageManagerApis.getPackageInfoNoThrow(packageName, flags, userId);
+    }
+
     public PackageInfo ensureCallingPackageForUserService(String packageName, int appId, int userId) {
-        @SuppressLint("UnsafeOptInUsageError")
-        PackageInfo packageInfo = PackageManagerApis.getPackageInfoNoThrow(packageName, 0x00002000 /*PackageManager.MATCH_UNINSTALLED_PACKAGES*/, userId);
+        PackageInfo packageInfo = getPackageInfo(packageName, 0x00002000 /*PackageManager.MATCH_UNINSTALLED_PACKAGES*/, userId);
         if (packageInfo == null || packageInfo.applicationInfo == null) {
             throw new SecurityException("unable to find package " + packageName);
         }
@@ -68,6 +76,16 @@ public abstract class UserServiceManager {
      * The key of a service. The user is part of it: the same package in a work profile is another
      * app, with another uid and its own services.
      */
+    /**
+     * A null check that stays in a minified build: the manager's R8 rules may take away a call to
+     * Objects.requireNonNull whose result is unused, and these guard what apps send.
+     */
+    private static void checkNotNull(Object value, String message) {
+        if (value == null) {
+            throw new IllegalArgumentException(message);
+        }
+    }
+
     private static String serviceKey(int userId, String packageName, String tag, String className) {
         return packageKey(userId, packageName) + ":" + (tag != null ? tag : className);
     }
@@ -77,7 +95,7 @@ public abstract class UserServiceManager {
     }
 
     public int removeUserService(IShizukuServiceConnection conn, Bundle options) {
-        Objects.requireNonNull(options, "options is null");
+        checkNotNull(options, "options is null");
         ComponentName componentName = Objects.requireNonNull(options.getParcelable(USER_SERVICE_ARG_COMPONENT), "component is null");
 
         int uid = Binder.getCallingUid();
@@ -125,8 +143,8 @@ public abstract class UserServiceManager {
     }
 
     public int addUserService(IShizukuServiceConnection conn, Bundle options, int callingApiVersion) {
-        Objects.requireNonNull(conn, "connection is null");
-        Objects.requireNonNull(options, "options is null");
+        checkNotNull(conn, "connection is null");
+        checkNotNull(options, "options is null");
 
         int uid = Binder.getCallingUid();
         int appId = UserHandleCompat.getAppId(uid);
@@ -256,6 +274,15 @@ public abstract class UserServiceManager {
 
         java.lang.Process process = null;
         try {
+            // Queued before a revoke, a removal or its timeout took the record away: nothing
+            // would end a process started now, which would run the app's code with the server's
+            // privileges after it lost them.
+            synchronized (this) {
+                if (record.destroyed) {
+                    LOGGER.i("Service record %s (%s) was removed before it started", key, record.logId());
+                    return;
+                }
+            }
             // Inside the try: what it throws would otherwise end the whole server, since nothing
             // catches it on the executor's thread.
             ProcessBuilder builder = newUserServiceProcess(record, key, packageName, classname, processNameSuffix, callingUid, use32Bits && AbiUtil.has32Bit(), debug);
@@ -266,8 +293,22 @@ public abstract class UserServiceManager {
                     .redirectOutput(devNull)
                     .redirectError(devNull)
                     .start();
-            record.startedPid = pidOf(process);
-            record.startedProcess = process;
+            int pid = pidOf(process);
+            // Published under the lock the record is removed under: removed while the process
+            // was starting, it never saw the process, which is ended here before it is given its
+            // token, so the app's code is never loaded.
+            synchronized (this) {
+                if (record.destroyed) {
+                    LOGGER.i("Service record %s (%s) was removed while it started; ending pid %d", key, record.logId(), pid);
+                    if (pid > 0) {
+                        ProcessTree.kill(pid);
+                    }
+                    process.destroy();
+                    return;
+                }
+                record.startedPid = pid;
+                record.startedProcess = process;
+            }
             // The token goes through the process's input, read once and closed: on its command
             // line, any process could read it from /proc while the service was starting, and
             // attach its own binder in its place.
@@ -336,8 +377,8 @@ public abstract class UserServiceManager {
     }
 
     public void attachUserService(IBinder binder, Bundle options) {
-        Objects.requireNonNull(binder, "binder is null");
-        Objects.requireNonNull(options, "options is null");
+        checkNotNull(binder, "binder is null");
+        checkNotNull(options, "options is null");
         String token = Objects.requireNonNull(options.getString(ShizukuApiConstants.USER_SERVICE_ARG_TOKEN), "token is null");
 
         boolean orphan = false;

@@ -57,6 +57,9 @@ public abstract class UserServiceRecord {
     /** The process started for it, ended with the record if it never attached. */
     public volatile java.lang.Process startedProcess;
 
+    /** Set once the record is removed: a process started for it after that is ended at once. */
+    public volatile boolean destroyed;
+
     /** How long a service has to exit by itself once it is asked to. */
     private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;
@@ -178,6 +181,7 @@ public abstract class UserServiceRecord {
     }
 
     public void destroy() {
+        destroyed = true;
         starting = false;
         Runnable timeout = startTimeoutCallback;
         startTimeoutCallback = null;

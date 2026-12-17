@@ -205,7 +205,15 @@ public abstract class Service<
     @Override
     public final int checkPermission(String permission) throws RemoteException {
         enforceCallingPermission("checkPermission");
-        return PermissionManagerApis.checkPermission(permission, Os.getuid());
+        return checkServerPermission(permission, Os.getuid());
+    }
+
+    /**
+     * Whether the server's uid holds [permission]. A server whose platform changed the call
+     * (Android 17) answers here with its own way of asking.
+     */
+    protected int checkServerPermission(String permission, int uid) throws RemoteException {
+        return PermissionManagerApis.checkPermission(permission, uid);
     }
 
     @Override
