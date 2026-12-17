@@ -10,6 +10,8 @@
 #include <pthread.h>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
+#include <dirent.h>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -80,6 +82,43 @@ static bool initVectorFromBlock(std::vector<const char *> &vector, const char *b
 
 static bool isCStringWithin(const char *buf, jsize len) {
     return buf != nullptr && len > 0 && std::memchr(buf, '\0', (size_t) len) != nullptr;
+}
+
+/**
+ * Sends [sig] to every process of the session [sid]: the shell started for a client leads one
+ * of its own, and what it runs stays in it, in the shell's process group or, with job control,
+ * in a group per job. Signalling the shell alone left those running after the client was gone.
+ */
+static void killSession(pid_t sid, int sig) {
+    kill(-sid, sig);
+    DIR *dir = opendir("/proc");
+    if (!dir) {
+        kill(sid, sig);
+        return;
+    }
+    while (dirent *entry = readdir(dir)) {
+        char *end;
+        long pid = strtol(entry->d_name, &end, 10);
+        if (*end != '\0' || pid <= 0) continue;
+
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+        FILE *file = fopen(path, "re");
+        if (!file) continue;
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, file);
+        fclose(file);
+        buf[n] = '\0';
+        // After the name, which may hold anything: state, ppid, pgrp, session.
+        char *paren = strrchr(buf, ')');
+        int ppid, pgrp, session;
+        char state;
+        if (paren && sscanf(paren + 1, " %c %d %d %d", &state, &ppid, &pgrp, &session) == 4
+                && session == sid) {
+            kill((pid_t) pid, sig);
+        }
+    }
+    closedir(dir);
 }
 
 static void closeFdIfOpen(int fd) {
@@ -240,7 +279,7 @@ static jint RishHost_startHost(
             std::lock_guard<std::mutex> lock(g_children_mutex);
             if (!child->reaped) {
                 LOGW("client dead, send signal %d to forked process", sig);
-                kill(pid, sig);
+                killSession(pid, sig);
             }
         };
         auto on_output_end = [signal_child]() { signal_child(SIGKILL); };
