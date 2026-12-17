@@ -80,7 +80,7 @@ void transfer(int in, int out, bool close_in, bool close_out, const std::functio
                 PLOGE("poll");
                 break;
             }
-            if (fds[1].revents & (POLLERR | POLLNVAL)) {
+            if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 write_error = true;
                 break;
             }

@@ -92,10 +92,19 @@ static jint RishTerminal_start(
         sem_post(&exit_sem);
     };
 
+    // Done once both outputs are copied out: told by stdout alone, rish exited while stderr
+    // still had output to write, which was lost.
+    auto remaining = std::make_shared<std::atomic_int>(err_tty ? 1 : 2);
+    auto output_done = [=]() {
+        if (remaining->fetch_sub(1) == 1) {
+            func();
+        }
+    };
+
     transfer_async(STDIN_FILENO, stdin_pipe, nullptr, false, true);
-    transfer_async(stdout_pipe, STDOUT_FILENO, func, true, false);
+    transfer_async(stdout_pipe, STDOUT_FILENO, output_done, true, false);
     if (!err_tty) {
-        transfer_async(stderr_pipe, STDERR_FILENO, nullptr, true, false);
+        transfer_async(stderr_pipe, STDERR_FILENO, output_done, true, false);
     }
 
     return tty_fd;

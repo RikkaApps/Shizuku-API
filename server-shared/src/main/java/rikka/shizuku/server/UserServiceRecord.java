@@ -1,10 +1,7 @@
 package rikka.shizuku.server;
 
-import static rikka.shizuku.ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy;
-
 import android.os.Binder;
 import android.os.IBinder;
-import android.os.Parcel;
 import android.os.RemoteCallbackList;
 
 import java.util.UUID;
@@ -60,8 +57,6 @@ public abstract class UserServiceRecord {
     /** Set once the record is removed: a process started for it after that is ended at once. */
     public volatile boolean destroyed;
 
-    /** How long a service has to exit by itself once it is asked to. */
-    private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;
 
     /** The user and package the service runs for, or -1 and null when not known. */
@@ -207,33 +202,11 @@ public abstract class UserServiceRecord {
             process.destroy();
         }
 
-        if (service != null && service.pingBinder()) {
-            final IBinder destroyed = service;
-            final int destroyedPid = pid;
-            // Asked to stop, which is all the app's code is obliged to hear: one whose destroy()
-            // does not exit would go on running with the server's privileges after a revoke.
-            HandlerUtil.getMainHandler().postDelayed(() -> {
-                if (destroyedPid > 0 && destroyed.pingBinder()) {
-                    // The pid was sent with the binder: killed only if the server started it.
-                    if (ProcessTree.isStartedForApp(destroyedPid)) {
-                        LOGGER.w("Service record %s did not exit when asked; killing pid %d", logId(), destroyedPid);
-                        ProcessTree.kill(destroyedPid);
-                    } else {
-                        LOGGER.w("Service record %s did not exit when asked; pid %d is not a user service, not killed", logId(), destroyedPid);
-                    }
-                }
-            }, DESTROY_GRACE_MS);
-            Parcel data = Parcel.obtain();
-            Parcel reply = Parcel.obtain();
-            try {
-                data.writeInterfaceToken(service.getInterfaceDescriptor());
-                service.transact(USER_SERVICE_TRANSACTION_destroy, data, reply, Binder.FLAG_ONEWAY);
-            } catch (Throwable e) {
-                LOGGER.w("Failed to call destroy %s", logId());
-            } finally {
-                data.recycle();
-                reply.recycle();
-            }
+        // Asked to stop, which is all the app's code is obliged to hear, and killed if it has
+        // not: one whose destroy() does not exit would go on running with the server's
+        // privileges after a revoke. Nothing here waits on it, see UserServiceDestroyer.
+        if (service != null) {
+            UserServiceDestroyer.destroy(service, pid, "Service record " + logId());
         }
 
         callbacks.kill();

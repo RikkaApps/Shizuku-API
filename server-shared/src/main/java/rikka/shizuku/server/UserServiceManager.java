@@ -16,7 +16,6 @@ import android.content.pm.PackageInfo;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.os.Parcel;
 import android.text.format.DateUtils;
 import android.util.ArrayMap;
 
@@ -122,6 +121,11 @@ public abstract class UserServiceManager {
                 removeUserServiceLocked(record);
             } else if (conn != null) {
                 record.callbacks.unregister(conn);
+                // The last connection of a service that runs only for its connections: with none
+                // left, no death would ever end it, and it ran on until the server did.
+                if (record.isUnused()) {
+                    removeUserServiceLocked(record);
+                }
             }
         }
         return 0;
@@ -172,7 +176,7 @@ public abstract class UserServiceManager {
                 if (record != null) {
                     record.callbacks.register(conn);
 
-                    if (record.service != null && record.service.pingBinder()) {
+                    if (record.service != null && record.service.isBinderAlive()) {
                         record.broadcastBinderReceived();
 
                         if (callingApiVersion >= 13) {
@@ -192,7 +196,7 @@ public abstract class UserServiceManager {
                 UserServiceRecord newRecord = createUserServiceRecordIfNeededLocked(record, key, userId, versionCode, daemon, packageInfo);
                 newRecord.callbacks.register(conn);
 
-                if (newRecord.service != null && newRecord.service.pingBinder()) {
+                if (newRecord.service != null && newRecord.service.isBinderAlive()) {
                     newRecord.broadcastBinderReceived();
                 } else if (!newRecord.starting) {
                     newRecord.setStartingTimeout(DateUtils.SECOND_IN_MILLIS * 30);
@@ -216,7 +220,7 @@ public abstract class UserServiceManager {
         if (record != null) {
             if (record.versionCode != versionCode) {
                 LOGGER.v("Remove service record %s (%s) because version code not matched (old=%d, new=%d)", key, record.logId(), record.versionCode, versionCode);
-            } else if (!record.starting && (record.service == null || !record.service.pingBinder())) {
+            } else if (!record.starting && (record.service == null || !record.service.isBinderAlive())) {
                 LOGGER.v("Service in record %s (%s) is dead", key, record.logId());
             } else {
                 LOGGER.i("Found existing service record %s (%s)", key, record.logId());
@@ -346,34 +350,9 @@ public abstract class UserServiceManager {
     }
 
     private void destroyOrphanBinder(IBinder binder, int pid) {
-        if (binder == null || !binder.pingBinder()) {
-            return;
-        }
-
-        // As for a record's service: killed if it does not exit when asked. The pid is the one
-        // the caller sent, so only a process the server started for an app is killed through it.
-        HandlerUtil.getMainHandler().postDelayed(() -> {
-            if (pid > 0 && binder.pingBinder()) {
-                if (ProcessTree.isStartedForApp(pid)) {
-                    LOGGER.w("Orphaned user service did not exit when asked; killing pid %d", pid);
-                    ProcessTree.kill(pid);
-                } else {
-                    LOGGER.w("Orphaned user service did not exit when asked; pid %d is not a user service, not killed", pid);
-                }
-            }
-        }, 5000);
-
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(binder.getInterfaceDescriptor());
-            binder.transact(ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy, data, reply, Binder.FLAG_ONEWAY);
-        } catch (Throwable e) {
-            LOGGER.w("Failed to destroy the orphaned user service binder", e);
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        // As for a record's service, without waiting on it: the caller is a binder thread, and
+        // for the manager, the one thread that attaches every app's services.
+        UserServiceDestroyer.destroy(binder, pid, "Orphaned user service");
     }
 
     public void attachUserService(IBinder binder, Bundle options) {
