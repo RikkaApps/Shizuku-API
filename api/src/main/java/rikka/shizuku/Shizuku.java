@@ -162,6 +162,20 @@ public class Shizuku {
         synchronized (BINDER_LOCK) {
             if (binder == newBinder) return;
 
+            // Its death is listened for before it is taken: one that arrived dead was taken
+            // anyway, in place of the binder held before, and with no death to be told of, it
+            // stayed for good, and those waiting for the server's death were never told.
+            BinderDeath newDeathRecipient = null;
+            if (newBinder != null) {
+                newDeathRecipient = new BinderDeath(newBinder);
+                try {
+                    newBinder.linkToDeath(newDeathRecipient, 0);
+                } catch (Throwable e) {
+                    Log.w("ShizukuApplication", "binder received dead, not taken", e);
+                    return;
+                }
+            }
+
             if (binder != null && deathRecipient != null) {
                 try {
                     binder.unlinkToDeath(deathRecipient, 0);
@@ -175,16 +189,7 @@ public class Shizuku {
                 binder = newBinder;
                 service = IShizukuService.Stub.asInterface(newBinder);
                 preV11 = false;
-
-                deathRecipient = new BinderDeath(newBinder);
-                try {
-                    newBinder.linkToDeath(deathRecipient, 0);
-                } catch (Throwable e) {
-                    // The binder arrived already dead, which is not an attach that worked: the line
-                    // here said "attachApplication" and nothing else, so a failed handover was
-                    // logged as a successful one.
-                    Log.w("ShizukuApplication", "linkToDeath failed", e);
-                }
+                deathRecipient = newDeathRecipient;
             }
         }
 
