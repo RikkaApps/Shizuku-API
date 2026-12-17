@@ -22,8 +22,19 @@ public abstract class RishService {
 
     private static final String TAG = "RishService";
 
-    /** By the client's pid. An ended one stays until its exit code has been asked for. */
-    private static final Map<Integer, RishHost> HOSTS = new ConcurrentHashMap<>();
+    /**
+     * By the client's uid and pid (see [clientKey]). An ended one stays until its exit code has
+     * been asked for.
+     */
+    private static final Map<Long, RishHost> HOSTS = new ConcurrentHashMap<>();
+
+    /**
+     * The calling client: its pid alone could be another app's by the time it asks, the first one
+     * having ended without asking for its exit code.
+     */
+    private static long clientKey() {
+        return (((long) Binder.getCallingUid()) << 32) | (Binder.getCallingPid() & 0xffffffffL);
+    }
 
     /**
      * Every session still running, whoever opened it. [HOSTS] keeps only the last one of each
@@ -47,7 +58,7 @@ public abstract class RishService {
             byte tty,
             ParcelFileDescriptor stdin, ParcelFileDescriptor stdout, ParcelFileDescriptor stderr) {
 
-        int callingPid = Binder.getCallingPid();
+        long client = clientKey();
 
         // Termux app set PATH and LD_PRELOAD to Termux's internal path.
         // Adb does not have sufficient permissions to access such places.
@@ -80,16 +91,14 @@ public abstract class RishService {
         // Started first: one that could not be started has no process to resize or ask about.
         host.start();
         RUNNING.add(host);
-        HOSTS.put(callingPid, host);
+        HOSTS.put(client, host);
         Log.d(TAG, "Forked " + host.getPid());
     }
 
     private void setWindowSize(long size) {
-        int callingPid = Binder.getCallingPid();
-
-        RishHost host = HOSTS.get(callingPid);
+        RishHost host = HOSTS.get(clientKey());
         if (host == null) {
-            Log.d(TAG, "Not existing host created by " + callingPid);
+            Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
             return;
         }
 
@@ -97,11 +106,11 @@ public abstract class RishService {
     }
 
     private int getExitCode() {
-        int callingPid = Binder.getCallingPid();
+        long client = clientKey();
 
-        RishHost host = HOSTS.get(callingPid);
+        RishHost host = HOSTS.get(client);
         if (host == null) {
-            Log.d(TAG, "Not existing host created by " + callingPid);
+            Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
             return -1;
         }
 
@@ -119,7 +128,7 @@ public abstract class RishService {
                 EXIT_CODE_WAITS.decrementAndGet();
             }
         }
-        HOSTS.remove(callingPid, host);
+        HOSTS.remove(client, host);
         return exitCode;
     }
 
@@ -140,7 +149,7 @@ public abstract class RishService {
                 running.remove();
             }
         }
-        Iterator<Map.Entry<Integer, RishHost>> it = HOSTS.entrySet().iterator();
+        Iterator<Map.Entry<Long, RishHost>> it = HOSTS.entrySet().iterator();
         while (it.hasNext()) {
             RishHost host = it.next().getValue();
             if (host.ownerUid == uid) {
@@ -163,6 +172,14 @@ public abstract class RishService {
 
     public abstract void enforceCallingPermission(String func);
 
+    private static void closeQuietly(ParcelFileDescriptor fd) {
+        if (fd == null) return;
+        try {
+            fd.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public boolean onTransact(int code, @NonNull Parcel data, @Nullable Parcel reply, int flags) {
         if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_createHost)) {
             Log.d(TAG, "TRANSACTION_createHost");
@@ -173,21 +190,34 @@ public abstract class RishService {
                 return true;
             }
 
-            ParcelFileDescriptor stdin;
-            ParcelFileDescriptor stdout;
+            ParcelFileDescriptor stdin = null;
+            ParcelFileDescriptor stdout = null;
             ParcelFileDescriptor stderr = null;
-
-            data.enforceInterface(RishConfig.getInterfaceToken());
-            byte tty = data.readByte();
-            stdin = data.readFileDescriptor();
-            stdout = data.readFileDescriptor();
-            if ((tty & RishConstants.ATTY_ERR) == 0) {
-                stderr = data.readFileDescriptor();
+            byte tty;
+            String[] args;
+            String[] env;
+            String dir;
+            try {
+                data.enforceInterface(RishConfig.getInterfaceToken());
+                tty = data.readByte();
+                stdin = data.readFileDescriptor();
+                stdout = data.readFileDescriptor();
+                if ((tty & RishConstants.ATTY_ERR) == 0) {
+                    stderr = data.readFileDescriptor();
+                }
+                args = data.createStringArray();
+                env = data.createStringArray();
+                dir = data.readString();
+                createHost(args, env, dir, tty, stdin, stdout, stderr);
+            } catch (RuntimeException e) {
+                // A request that does not read whole, or a session that could not be made: the
+                // descriptors it carried are not kept. Once handed to a session these are
+                // detached, and closing them does nothing.
+                closeQuietly(stdin);
+                closeQuietly(stdout);
+                closeQuietly(stderr);
+                throw e;
             }
-            String[] args = data.createStringArray();
-            String[] env = data.createStringArray();
-            String dir = data.readString();
-            createHost(args, env, dir, tty, stdin, stdout, stderr);
             reply.writeNoException();
             return true;
         } else if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize)) {

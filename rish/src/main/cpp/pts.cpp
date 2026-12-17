@@ -59,43 +59,49 @@ struct transfer_thread_data {
     bool close_in;
     bool close_out;
     std::function<void()> function;
+    std::function<void()> on_write_error;
 };
 
-void transfer(int in, int out, bool close_in, bool close_out, const std::function<void()> &function) {
+void transfer(int in, int out, bool close_in, bool close_out, const std::function<void()> &function,
+              const std::function<void()> &on_write_error) {
     char buf[8192];
     int len;
+    bool write_error = false;
     while ((len = TEMP_FAILURE_RETRY(read(in, buf, 8192))) > 0) {
         if (write_full(out, buf, len) == -1) {
-            //PLOGE("write");
+            write_error = true;
             break;
         }
     }
-    //PLOGE("read");
 
     if (close_in) close(in);
     if (close_out) close(out);
+    if (write_error && on_write_error) on_write_error();
     if (function) function();
 }
 
 static void *transfer_thread(void *_data) {
     auto data = (transfer_thread_data *) _data;
-    transfer(data->in, data->out, data->close_in, data->close_out, data->function);
+    transfer(data->in, data->out, data->close_in, data->close_out, data->function, data->on_write_error);
     delete data;
     return nullptr;
 }
 
-void transfer_async(int in, int out, const std::function<void()> &function, bool close_in, bool close_out) {
+void transfer_async(int in, int out, const std::function<void()> &function, bool close_in, bool close_out,
+                    const std::function<void()> &on_write_error) {
     pthread_t pthread;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    auto *data = new transfer_thread_data{in, out, close_in, close_out, function};
+    auto *data = new transfer_thread_data{in, out, close_in, close_out, function, on_write_error};
     int rc = pthread_create(&pthread, &attr, transfer_thread, data);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         delete data;
         if (close_in && in >= 0) close(in);
         if (close_out && out >= 0) close(out);
+        // Nothing will copy it: for the client, as good as gone.
+        if (on_write_error) on_write_error();
         if (function) function();
     }
 }

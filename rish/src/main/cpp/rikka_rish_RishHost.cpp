@@ -285,7 +285,11 @@ static jint RishHost_startHost(
         // Its pid is not reaped while this runs (see RishHost_waitFor), so it can't be another's,
         // and the lock is not held over the look through /proc, which would hold up every other
         // session.
-        auto signal_child = [pid, child](int sig) {
+        //
+        // A hangup comes first, then after a while a kill: a terminal's going away is what a
+        // hangup says, and what the session put in the background, ignoring it, ends then too.
+        // The child is not reaped in between, so its pid still names it and its session.
+        auto signal_child = [pid, child](int sig, int then_kill_after_ms) {
             {
                 std::lock_guard<std::mutex> lock(g_children_mutex);
                 if (child->reaped) {
@@ -295,27 +299,35 @@ static jint RishHost_startHost(
             }
             LOGW("client dead, send signal %d to forked process", sig);
             killSession(pid, sig);
+            if (then_kill_after_ms > 0) {
+                usleep(then_kill_after_ms * 1000);
+                killSession(pid, SIGKILL);
+            }
             {
                 std::lock_guard<std::mutex> lock(g_children_mutex);
                 child->signalling--;
             }
             g_children_cv.notify_all();
         };
-        auto on_output_end = [signal_child]() { signal_child(SIGKILL); };
+        // Only when what it writes can't reach the client: that is the client gone. Its output
+        // coming to an end is not, as a command may close it and go on, or end with it; killing
+        // it then took its exit code and what it wrote after, and looked through all of /proc
+        // for each command run.
+        auto on_client_gone = [signal_child]() { signal_child(SIGKILL, 0); };
 
         if (in_tty) {
             // The end of a terminal's input is the terminal going away, which is what a hangup
             // says. Closing this descriptor does not say it: the others keep the terminal open.
-            transfer_async(stdin_read, ptmx_in, [signal_child]() { signal_child(SIGHUP); });
+            transfer_async(stdin_read, ptmx_in, [signal_child]() { signal_child(SIGHUP, 500); });
         } else {
             transfer_async(stdin_read, stdin_pipe[1]);
             closeFdIfOpen(stdin_pipe[0]);
         }
 
         if (out_tty) {
-            transfer_async(ptmx_out, stdout_write, on_output_end);
+            transfer_async(ptmx_out, stdout_write, nullptr, true, true, on_client_gone);
         } else {
-            transfer_async(stdout_pipe[0], stdout_write, on_output_end);
+            transfer_async(stdout_pipe[0], stdout_write, nullptr, true, true, on_client_gone);
             closeFdIfOpen(stdout_pipe[1]);
             if (tty) {
                 // A terminal used for input or errors only still has output: the echo of what is
@@ -326,7 +338,7 @@ static jint RishHost_startHost(
         }
 
         if (!err_tty) {
-            transfer_async(stderr_pipe[0], stderr_write);
+            transfer_async(stderr_pipe[0], stderr_write, nullptr, true, true, on_client_gone);
             closeFdIfOpen(stderr_pipe[1]);
         } else {
             closeFdIfOpen(stderr_write);
