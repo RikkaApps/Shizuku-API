@@ -46,7 +46,17 @@ public abstract class UserServiceRecord {
     private static final long DESTROY_GRACE_MS = 5000;
     public volatile boolean starting;
 
+    /** The user and package the service runs for, or -1 and null when not known. */
+    public final int userId;
+    public final String packageName;
+
     public UserServiceRecord(int versionCode, boolean daemon) {
+        this(versionCode, daemon, -1, null);
+    }
+
+    public UserServiceRecord(int versionCode, boolean daemon, int userId, String packageName) {
+        this.userId = userId;
+        this.packageName = packageName;
         this.versionCode = versionCode;
         this.token = UUID.randomUUID().toString() + "-" + System.currentTimeMillis();
         this.deathRecipient = () -> {
@@ -162,8 +172,13 @@ public abstract class UserServiceRecord {
             // does not exit would go on running with the server's privileges after a revoke.
             HandlerUtil.getMainHandler().postDelayed(() -> {
                 if (destroyedPid > 0 && destroyed.pingBinder()) {
-                    LOGGER.w("Service record %s did not exit when asked; killing pid %d", token, destroyedPid);
-                    ProcessTree.kill(destroyedPid);
+                    // The pid was sent with the binder: killed only if the server started it.
+                    if (ProcessTree.isStartedForApp(destroyedPid)) {
+                        LOGGER.w("Service record %s did not exit when asked; killing pid %d", token, destroyedPid);
+                        ProcessTree.kill(destroyedPid);
+                    } else {
+                        LOGGER.w("Service record %s did not exit when asked; pid %d is not a user service, not killed", token, destroyedPid);
+                    }
                 }
             }, DESTROY_GRACE_MS);
             Parcel data = Parcel.obtain();

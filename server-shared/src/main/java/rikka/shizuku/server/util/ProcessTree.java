@@ -91,6 +91,38 @@ public final class ProcessTree {
     }
 
     /**
+     * Whether [pid] was started for an app: its environment has [OWNER_ENV]. For a pid that came
+     * from outside, before it is killed: only those are ever ours to end.
+     */
+    public static boolean isStartedForApp(int pid) {
+        if (pid <= 1 || pid == Os.getpid() || uidOf(pid) != Os.getuid()) {
+            return false;
+        }
+        byte[] environ = readBytes(new File("/proc/" + pid + "/environ"), 256 * 1024);
+        if (environ == null) {
+            return false;
+        }
+        byte[] prefix = (OWNER_ENV + "=").getBytes(StandardCharsets.UTF_8);
+        int start = 0;
+        while (start < environ.length) {
+            int end = start;
+            while (end < environ.length && environ[end] != 0) end++;
+            if (end - start > prefix.length) {
+                boolean same = true;
+                for (int i = 0; i < prefix.length; i++) {
+                    if (environ[start + i] != prefix[i]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return true;
+            }
+            start = end + 1;
+        }
+        return false;
+    }
+
+    /**
      * Kills every process of this process's uid whose environment says it was started for [uid],
      * with SIGKILL, and returns how many. This one is never among them.
      */
@@ -180,7 +212,9 @@ public final class ProcessTree {
      * to init, and they could not be found through it anymore.
      */
     public static void kill(int pid) {
-        if (pid <= 0) {
+        int myPid = Os.getpid();
+        // Never init, and never the server: one of its ancestors would reach it through here.
+        if (pid <= 1 || pid == myPid) {
             return;
         }
         int myUid = Os.getuid();
@@ -188,6 +222,9 @@ public final class ProcessTree {
         tree.add(pid);
         tree.addAll(descendantsOf(pid));
         for (int p : tree) {
+            if (p <= 1 || p == myPid) {
+                continue;
+            }
             // Not one that runs as someone else (su, run-as): not ours to end.
             if (uidOf(p) != myUid) {
                 continue;

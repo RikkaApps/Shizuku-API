@@ -212,7 +212,7 @@ public abstract class UserServiceManager {
             removeUserServiceLocked(record);
         }
 
-        record = new UserServiceRecord(versionCode, daemon) {
+        record = new UserServiceRecord(versionCode, daemon, userId, packageInfo.packageName) {
 
             @Override
             public void removeSelf() {
@@ -291,11 +291,16 @@ public abstract class UserServiceManager {
             return;
         }
 
-        // As for a record's service: killed if it does not exit when asked.
+        // As for a record's service: killed if it does not exit when asked. The pid is the one
+        // the caller sent, so only a process the server started for an app is killed through it.
         HandlerUtil.getMainHandler().postDelayed(() -> {
             if (pid > 0 && binder.pingBinder()) {
-                LOGGER.w("Orphaned user service did not exit when asked; killing pid %d", pid);
-                ProcessTree.kill(pid);
+                if (ProcessTree.isStartedForApp(pid)) {
+                    LOGGER.w("Orphaned user service did not exit when asked; killing pid %d", pid);
+                    ProcessTree.kill(pid);
+                } else {
+                    LOGGER.w("Orphaned user service did not exit when asked; pid %d is not a user service, not killed", pid);
+                }
             }
         }, 5000);
 
@@ -337,6 +342,8 @@ public abstract class UserServiceManager {
         if (orphan) {
             LOGGER.w("Received binder for unknown/expired token %s; destroying the attaching service", token);
             destroyOrphanBinder(binder, options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1));
+            // For the caller to tell: what attached was refused, not taken.
+            throw new IllegalArgumentException("Unknown or expired user service token");
         }
     }
 
