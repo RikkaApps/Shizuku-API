@@ -26,7 +26,7 @@ public abstract class UserServiceRecord {
                 return;
             }
 
-            LOGGER.v("Remove service record %s since it does not run as a daemon and all connections are gone", token);
+            LOGGER.v("Remove service record %s since it does not run as a daemon and all connections are gone", logId());
             removeSelfIfUnused();
         }
     }
@@ -36,6 +36,15 @@ public abstract class UserServiceRecord {
     private final IBinder.DeathRecipient deathRecipient;
     public final int versionCode;
     public String token;
+
+    /**
+     * What the logs name this record by: not the token, which lets whoever has it attach a
+     * service, and the logs are read by more than the server.
+     */
+    public String logId() {
+        String t = token;
+        return t != null && t.length() > 8 ? t.substring(0, 8) : String.valueOf(t);
+    }
     public IBinder service;
     public final RemoteCallbackList<IShizukuServiceConnection> callbacks = new ConnectionList();
     public volatile boolean daemon;
@@ -60,7 +69,7 @@ public abstract class UserServiceRecord {
         this.versionCode = versionCode;
         this.token = UUID.randomUUID().toString() + "-" + System.currentTimeMillis();
         this.deathRecipient = () -> {
-            LOGGER.v("Binder for service record %s is dead", token);
+            LOGGER.v("Binder for service record %s is dead", logId());
             removeSelf();
         };
         this.daemon = daemon;
@@ -68,16 +77,16 @@ public abstract class UserServiceRecord {
 
     public void setStartingTimeout(long timeoutMillis) {
         if (starting) {
-            LOGGER.w("Service record %s is already starting", token);
+            LOGGER.w("Service record %s is already starting", logId());
             return;
         }
 
-        LOGGER.v("Set starting timeout for service record %s: %d", token, timeoutMillis);
+        LOGGER.v("Set starting timeout for service record %s: %d", logId(), timeoutMillis);
 
         starting = true;
         startTimeoutCallback = () -> {
             if (starting) {
-                LOGGER.w("Service record %s is not started in %d ms", token, timeoutMillis);
+                LOGGER.w("Service record %s is not started in %d ms", logId(), timeoutMillis);
                 removeSelf();
             }
         };
@@ -89,7 +98,7 @@ public abstract class UserServiceRecord {
     }
 
     public void setBinder(IBinder binder) {
-        LOGGER.v("Binder received for service record %s", token);
+        LOGGER.v("Binder received for service record %s", logId());
 
         starting = false;
         Runnable timeout = startTimeoutCallback;
@@ -103,7 +112,7 @@ public abstract class UserServiceRecord {
         try {
             binder.linkToDeath(deathRecipient, 0);
         } catch (Throwable tr) {
-            LOGGER.w("linkToDeath %s", token);
+            LOGGER.w("linkToDeath %s", logId());
             service = null;
             removeSelf();
             return;
@@ -113,28 +122,28 @@ public abstract class UserServiceRecord {
     }
 
     public void broadcastBinderReceived() {
-        LOGGER.v("Broadcast binder received for service record %s", token);
+        LOGGER.v("Broadcast binder received for service record %s", logId());
 
         int count = callbacks.beginBroadcast();
         for (int i = 0; i < count; i++) {
             try {
                 callbacks.getBroadcastItem(i).connected(service);
             } catch (Throwable e) {
-                LOGGER.w("Failed to call connected %s", token);
+                LOGGER.w("Failed to call connected %s", logId());
             }
         }
         callbacks.finishBroadcast();
     }
 
     public void broadcastBinderDied() {
-        LOGGER.v("Broadcast binder died for service record %s", token);
+        LOGGER.v("Broadcast binder died for service record %s", logId());
 
         int count = callbacks.beginBroadcast();
         for (int i = 0; i < count; i++) {
             try {
                 callbacks.getBroadcastItem(i).died();
             } catch (Throwable e) {
-                LOGGER.w("Failed to call died %s", token);
+                LOGGER.w("Failed to call died %s", logId());
             }
         }
         callbacks.finishBroadcast();
@@ -174,10 +183,10 @@ public abstract class UserServiceRecord {
                 if (destroyedPid > 0 && destroyed.pingBinder()) {
                     // The pid was sent with the binder: killed only if the server started it.
                     if (ProcessTree.isStartedForApp(destroyedPid)) {
-                        LOGGER.w("Service record %s did not exit when asked; killing pid %d", token, destroyedPid);
+                        LOGGER.w("Service record %s did not exit when asked; killing pid %d", logId(), destroyedPid);
                         ProcessTree.kill(destroyedPid);
                     } else {
-                        LOGGER.w("Service record %s did not exit when asked; pid %d is not a user service, not killed", token, destroyedPid);
+                        LOGGER.w("Service record %s did not exit when asked; pid %d is not a user service, not killed", logId(), destroyedPid);
                     }
                 }
             }, DESTROY_GRACE_MS);
@@ -187,7 +196,7 @@ public abstract class UserServiceRecord {
                 data.writeInterfaceToken(service.getInterfaceDescriptor());
                 service.transact(USER_SERVICE_TRANSACTION_destroy, data, reply, Binder.FLAG_ONEWAY);
             } catch (Throwable e) {
-                LOGGER.w("Failed to call destroy %s", token);
+                LOGGER.w("Failed to call destroy %s", logId());
             } finally {
                 data.recycle();
                 reply.recycle();

@@ -197,11 +197,11 @@ public abstract class UserServiceManager {
 
         if (record != null) {
             if (record.versionCode != versionCode) {
-                LOGGER.v("Remove service record %s (%s) because version code not matched (old=%d, new=%d)", key, record.token, record.versionCode, versionCode);
+                LOGGER.v("Remove service record %s (%s) because version code not matched (old=%d, new=%d)", key, record.logId(), record.versionCode, versionCode);
             } else if (!record.starting && (record.service == null || !record.service.pingBinder())) {
-                LOGGER.v("Service in record %s (%s) is dead", key, record.token);
+                LOGGER.v("Service in record %s (%s) is dead", key, record.logId());
             } else {
-                LOGGER.i("Found existing service record %s (%s)", key, record.token);
+                LOGGER.i("Found existing service record %s (%s)", key, record.logId());
 
                 if (record.daemon != daemon) {
                     record.setDaemon(daemon);
@@ -244,7 +244,7 @@ public abstract class UserServiceManager {
         onUserServiceRecordCreated(record, packageInfo);
 
         userServiceRecords.put(key, record);
-        LOGGER.i("New service record %s (%s): version=%d, daemon=%s, apk=%s", key, record.token, versionCode, Boolean.toString(daemon), packageInfo.applicationInfo.sourceDir);
+        LOGGER.i("New service record %s (%s): version=%d, daemon=%s, apk=%s", key, record.logId(), versionCode, Boolean.toString(daemon), packageInfo.applicationInfo.sourceDir);
         return record;
     }
 
@@ -252,7 +252,7 @@ public abstract class UserServiceManager {
             UserServiceRecord record, String key, String token, String packageName,
             String classname, String processNameSuffix, int callingUid, boolean use32Bits, boolean debug) {
 
-        LOGGER.v("Starting process for service record %s (%s)...", key, token);
+        LOGGER.v("Starting process for service record %s (%s)...", key, record.logId());
 
         int exitCode;
         try {
@@ -277,7 +277,7 @@ public abstract class UserServiceManager {
                 throw new IllegalStateException("sh exited with " + exitCode);
             }
         } catch (Throwable e) {
-            LOGGER.w(e, "Failed to start user service %s (%s)", key, token);
+            LOGGER.w(e, "Failed to start user service %s (%s)", key, record.logId());
             record.removeSelf();
         }
     }
@@ -323,6 +323,7 @@ public abstract class UserServiceManager {
         String token = Objects.requireNonNull(options.getString(ShizukuApiConstants.USER_SERVICE_ARG_TOKEN), "token is null");
 
         boolean orphan = false;
+        boolean replay = false;
         synchronized (this) {
             Map.Entry<String, UserServiceRecord> entry = null;
             for (Map.Entry<String, UserServiceRecord> e : userServiceRecords.entrySet()) {
@@ -333,14 +334,22 @@ public abstract class UserServiceManager {
             }
             if (entry == null) {
                 orphan = true;
+            } else if (entry.getValue().service != null) {
+                // A token is good for one attach, that of the process started for it. Taken
+                // again, the binder its app is connected to would be replaced by the caller's.
+                replay = true;
             } else {
-                LOGGER.v("Received binder for service record %s", token);
+                LOGGER.v("Received binder for service record %s", entry.getValue().logId());
                 entry.getValue().pid = options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1);
                 entry.getValue().setBinder(binder);
             }
         }
+        if (replay) {
+            LOGGER.w("Received a second binder for a service record that has one, refused");
+            throw new IllegalStateException("User service token already used");
+        }
         if (orphan) {
-            LOGGER.w("Received binder for unknown/expired token %s; destroying the attaching service", token);
+            LOGGER.w("Received binder for an unknown or expired token; destroying the attaching service");
             destroyOrphanBinder(binder, options.getInt(ShizukuApiConstants.USER_SERVICE_ARG_PID, -1));
             // For the caller to tell: what attached was refused, not taken.
             throw new IllegalArgumentException("Unknown or expired user service token");
@@ -364,7 +373,7 @@ public abstract class UserServiceManager {
         if (snapshot != null) {
             for (UserServiceRecord record : snapshot) {
                 record.removeSelf();
-                LOGGER.i("Remove user service %s for package %s of user %d", record.token, packageName, userId);
+                LOGGER.i("Remove user service %s for package %s of user %d", record.logId(), packageName, userId);
             }
         }
     }
