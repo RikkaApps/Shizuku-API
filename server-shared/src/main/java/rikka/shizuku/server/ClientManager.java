@@ -71,6 +71,7 @@ public class ClientManager<ConfigMgr extends ConfigManager> {
         long clientKey = key(uid, pid);
         IBinder binder = client.asBinder();
         IBinder.DeathRecipient deathRecipient = () -> clientRecords.remove(clientKey, clientRecord);
+        clientRecord.deathRecipient = deathRecipient;
         try {
             binder.linkToDeath(deathRecipient, 0);
         } catch (RemoteException e) {

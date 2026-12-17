@@ -33,6 +33,8 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     private InputStream is;
     private InputStream es;
 
+    private IBinder.DeathRecipient deathRecipient;
+
     ShizukuRemoteProcess(IRemoteProcess remote) {
         this.remote = remote;
 
@@ -40,12 +42,15 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
         // or a process that dies in between would be removed first and then stay in here.
         CACHE.add(this);
 
-        try {
-            this.remote.asBinder().linkToDeath((IBinder.DeathRecipient) () -> {
-                Log.v(TAG, "remote process is dead");
+        // Held by this object, which the cache holds: recent Android versions may hold a death
+        // recipient only weakly, and once collected this object would stay in the cache for good.
+        deathRecipient = () -> {
+            Log.v(TAG, "remote process is dead");
 
-                CACHE.remove(ShizukuRemoteProcess.this);
-            }, 0);
+            CACHE.remove(ShizukuRemoteProcess.this);
+        };
+        try {
+            this.remote.asBinder().linkToDeath(deathRecipient, 0);
         } catch (RemoteException e) {
             Log.e(TAG, "linkToDeath", e);
             CACHE.remove(this);
