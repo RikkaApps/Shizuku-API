@@ -7,6 +7,6 @@ ifneq ($(NDK_DEBUG),1)
 APP_CFLAGS     += -Os -flto -Werror
 APP_CFLAGS     += -fvisibility=hidden -fvisibility-inlines-hidden
 APP_CFLAGS     += -fno-unwind-tables -fno-asynchronous-unwind-tables
-APP_CFLAGS     += -fno-stack-protector -fno-threadsafe-statics -U_FORTIFY_SOURCE
+APP_CFLAGS     += -fstack-protector-strong -fno-threadsafe-statics
 APP_LDFLAGS    += -flto -Wl,--icf=all -Wl,--exclude-libs,ALL
 endif

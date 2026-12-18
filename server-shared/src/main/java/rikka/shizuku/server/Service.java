@@ -15,7 +15,10 @@ import androidx.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
 
 import moe.shizuku.server.IRemoteProcess;
 import moe.shizuku.server.IShizukuApplication;
@@ -28,6 +31,7 @@ import rikka.shizuku.ShizukuApiConstants;
 import rikka.shizuku.server.api.RemoteProcessHolder;
 import rikka.shizuku.server.util.Logger;
 import rikka.shizuku.server.util.OsUtils;
+import rikka.shizuku.server.util.ProcessTree;
 import rikka.shizuku.server.util.UserHandleCompat;
 
 public abstract class Service<
@@ -53,6 +57,11 @@ public abstract class Service<
             @Override
             public void enforceCallingPermission(String func) {
                 Service.this.enforceCallingPermission(func);
+            }
+
+            @Override
+            protected String[] onCreateEnv(String[] env, int uid) {
+                return ProcessTree.withOwner(env, uid);
             }
         };
     }
@@ -150,18 +159,32 @@ public abstract class Service<
             targetFlags = flags;
         }
 
-        LOGGER.d("transact: uid=%d, descriptor=%s, code=%d", Binder.getCallingUid(), targetBinder.getInterfaceDescriptor(), targetCode);
+        if (targetBinder == null) {
+            throw new RemoteException("target binder is null");
+        }
+        // A binder of this process comes back as the object itself, and a call to it would run
+        // here as the server, past every check on who calls: forwarding is for other processes.
+        if (targetBinder instanceof Binder) {
+            LOGGER.w("transactRemote to a binder of the server itself refused, from uid=%d pid=%d", callingUid, callingPid);
+            throw new SecurityException("Cannot forward a transaction to a binder of the server itself");
+        }
+
         Parcel newData = Parcel.obtain();
         try {
-            newData.appendFrom(data, data.dataPosition(), data.dataAvail());
-        } catch (Throwable tr) {
-            LOGGER.w(tr, "appendFrom");
-            return;
-        }
-        try {
+            try {
+                newData.appendFrom(data, data.dataPosition(), data.dataAvail());
+            } catch (Throwable tr) {
+                LOGGER.w(tr, "appendFrom");
+                // Not an empty reply, which the client would read as a call that worked and
+                // returned nothing.
+                throw new IllegalStateException("Could not copy the call to forward: " + tr.getMessage());
+            }
             long id = Binder.clearCallingIdentity();
-            targetBinder.transact(targetCode, newData, reply, targetFlags);
-            Binder.restoreCallingIdentity(id);
+            try {
+                targetBinder.transact(targetCode, newData, reply, targetFlags);
+            } finally {
+                Binder.restoreCallingIdentity(id);
+            }
         } finally {
             newData.recycle();
         }
@@ -182,7 +205,15 @@ public abstract class Service<
     @Override
     public final int checkPermission(String permission) throws RemoteException {
         enforceCallingPermission("checkPermission");
-        return PermissionManagerApis.checkPermission(permission, Os.getuid());
+        return checkServerPermission(permission, Os.getuid());
+    }
+
+    /**
+     * Whether the server's uid holds [permission]. A server whose platform changed the call
+     * (Android 17) answers here with its own way of asking.
+     */
+    protected int checkServerPermission(String permission, int uid) throws RemoteException {
+        return PermissionManagerApis.checkPermission(permission, uid);
     }
 
     @Override
@@ -307,19 +338,79 @@ public abstract class Service<
     public final IRemoteProcess newProcess(String[] cmd, String[] env, String dir) {
         enforceCallingPermission("newProcess");
 
-        LOGGER.d("newProcess: uid=%d, cmd=%s, env=%s, dir=%s", Binder.getCallingUid(), Arrays.toString(cmd), Arrays.toString(env), dir);
+        // The command's name only: its arguments and environment may hold anything the app passes,
+        // passwords and tokens among them, and the log is read by more than the server.
+        LOGGER.d("newProcess: uid=%d, cmd=%s (%d args), %d env, dir=%s", Binder.getCallingUid(),
+                cmd != null && cmd.length > 0 ? cmd[0] : null, cmd != null ? cmd.length : 0,
+                env != null ? env.length : 0, dir);
 
+        int callingUid = Binder.getCallingUid();
         java.lang.Process process;
         try {
-            process = Runtime.getRuntime().exec(cmd, env, dir != null ? new File(dir) : null);
+            // Marked with its app, so that a revoke finds what it starts too, after it has ended.
+            process = Runtime.getRuntime().exec(cmd, ProcessTree.withOwner(env, callingUid), dir != null ? new File(dir) : null);
         } catch (IOException e) {
             throw new IllegalStateException(e.getMessage());
         }
 
-        ClientRecord clientRecord = clientManager.findClient(Binder.getCallingUid(), Binder.getCallingPid());
+        ClientRecord clientRecord = clientManager.findClient(callingUid, Binder.getCallingPid());
         IBinder token = clientRecord != null ? clientRecord.client.asBinder() : null;
 
-        return new RemoteProcessHolder(process, token);
+        RemoteProcessHolder holder = new RemoteProcessHolder(process, token, callingUid);
+        synchronized (processes) {
+            // Those that have ended are let go here, so the list stays as long as what runs.
+            Iterator<RemoteProcessHolder> it = processes.iterator();
+            while (it.hasNext()) {
+                try {
+                    if (!it.next().alive()) it.remove();
+                } catch (Throwable e) {
+                    it.remove();
+                }
+            }
+            processes.add(holder);
+        }
+        return holder;
+    }
+
+    /** Every process started through [newProcess] that may still run. */
+    private final List<RemoteProcessHolder> processes = new ArrayList<>();
+
+    /**
+     * Ends every process [uid] started through [newProcess], with what they started.
+     * <p>
+     * For a revoke: a process is otherwise ended only when the app process that started it dies,
+     * and one started by an app process that never attached has nothing to end it at all.
+     */
+    public void destroyProcessesOfUid(int uid) {
+        List<RemoteProcessHolder> toEnd = new ArrayList<>();
+        synchronized (processes) {
+            Iterator<RemoteProcessHolder> it = processes.iterator();
+            while (it.hasNext()) {
+                RemoteProcessHolder holder = it.next();
+                if (holder.getOwnerUid() == uid) {
+                    toEnd.add(holder);
+                    it.remove();
+                }
+            }
+        }
+        for (RemoteProcessHolder holder : toEnd) {
+            try {
+                holder.destroyWithDescendants();
+            } catch (Throwable e) {
+                LOGGER.w(e, "destroy a process of uid %d", uid);
+            }
+        }
+        List<Integer> rishPids = rishService.takeRunningPidsOfUid(uid);
+        for (int pid : rishPids) {
+            ProcessTree.kill(pid);
+        }
+        // And what is left of them: background jobs whose parent has ended belong to init now,
+        // and are found by the mark they inherited.
+        int marked = ProcessTree.killOwnedBy(uid);
+        if (!toEnd.isEmpty() || !rishPids.isEmpty() || marked > 0) {
+            LOGGER.i("ended %d process(es), %d rish session(s) and %d other marked process(es) of uid %d",
+                    toEnd.size(), rishPids.size(), marked, uid);
+        }
     }
 
     @CallSuper

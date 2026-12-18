@@ -16,6 +16,9 @@ public class RishTerminal {
 
     private static final String TAG = "RishTerminal";
 
+    /** What [waitForWindowSizeChange] answers when it cannot wait. */
+    private static final long WAIT_FAILED = -1;
+
     public static int getFd(FileDescriptor[] fileDescriptor, int i) {
         if (fileDescriptor == null) {
             return -1;
@@ -90,18 +93,28 @@ public class RishTerminal {
         ttyFd = start(tty, getFd(stdin, 1), getFd(stdout, 0), getFd(stderr, 0));
 
         if (ttyFd != -1) {
-            new Thread(() -> {
+            Thread thread = new Thread(() -> {
                 while (true) {
                     Log.d(TAG, "waitForWindowSizeChange");
 
+                    long size = waitForWindowSizeChange(ttyFd);
+                    if (size == WAIT_FAILED) {
+                        // It would fail the same way at once, over and over.
+                        Log.w(TAG, "Cannot wait for window size changes");
+                        return;
+                    }
+                    if (size == 0) {
+                        continue;
+                    }
                     try {
-                        long size = waitForWindowSizeChange(ttyFd);
                         setWindowSize(size);
                     } catch (Throwable e) {
                         Log.w(TAG, Log.getStackTraceString(e));
                     }
                 }
-            }).start();
+            }, "rish-window-size");
+            thread.setDaemon(true);
+            thread.start();
         }
     }
 
@@ -114,7 +127,7 @@ public class RishTerminal {
         try {
             data.writeInterfaceToken(RishConfig.getInterfaceToken());
             data.writeLong(size);
-            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize), data, null, 0);
+            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize), data, reply, 0);
             reply.readException();
         } finally {
             data.recycle();
@@ -130,9 +143,12 @@ public class RishTerminal {
 
         try {
             data.writeInterfaceToken(RishConfig.getInterfaceToken());
-            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_getExitCode), data, null, 0);
+            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_getExitCode), data, reply, 0);
             reply.readException();
-            return reply.readInt();
+            int code = reply.readInt();
+            // A server started before the manager was updated has forgotten the process by now, or
+            // not waited for it yet. It never reported a code, and that has always been a 0 here.
+            return code == -1 || code == Integer.MAX_VALUE ? 0 : code;
         } finally {
             data.recycle();
             reply.recycle();

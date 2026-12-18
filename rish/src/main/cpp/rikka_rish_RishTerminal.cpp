@@ -3,25 +3,31 @@
 #include <termios.h>
 #include <fcntl.h>
 #include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <semaphore.h>
 #include <atomic>
+#include <memory>
 #include <android/log.h>
 #include <pthread.h>
 #include "logging.h"
 #include "pts.h"
 
-static pthread_mutex_t mutex, winch_mutex;
+static sem_t exit_sem;
 static struct termios old_stdin{};
-static int tty_in_raw = 0;
+static std::atomic_bool tty_in_raw{false};
 
 static int64_t getWindowSize(int fd) {
     static_assert(sizeof(jlong) == sizeof(winsize));
-    jlong screen_size;
+    winsize w{};
 
-    if (ioctl(fd, TIOCGWINSZ, &screen_size) == -1) {
+    if (ioctl(fd, TIOCGWINSZ, &w) == -1) {
         PLOGE("ioctl TIOCGWINSZ");
         return 0;
     }
 
+    jlong screen_size = 0;
+    std::memcpy(&screen_size, &w, sizeof(w));
     return screen_size;
 }
 
@@ -29,12 +35,15 @@ static jbyte RishTerminal_prepare(JNIEnv *, jclass) {
     jbyte atty = 0;
     if (isatty(STDIN_FILENO)) atty |= ATTY_IN;
     if (isatty(STDOUT_FILENO)) atty |= ATTY_OUT;
-    if (isatty(STDERR_FILENO)) atty |= ATTY_ERR;
+    // Only together with the output: what the remote terminal prints comes back through the pipe
+    // for the output, so errors on a terminal of their own need a pipe of their own, or they are
+    // never shown ("rish -c command > file").
+    if ((atty & ATTY_OUT) && isatty(STDERR_FILENO)) atty |= ATTY_ERR;
 
     LOGD("istty stdin %d stdout %d stderr %d", (atty & ATTY_IN) ? 1 : 0, (atty & ATTY_OUT) ? 1 : 0,
          (atty & ATTY_ERR) ? 1 : 0);
 
-    if (atty & ATTY_OUT) {
+    if (atty != 0) {
         sigset_t winch;
         sigemptyset(&winch);
         sigaddset(&winch, SIGWINCH);
@@ -64,12 +73,8 @@ static jint RishTerminal_start(
 
     if (tty == ATTY_ALL) {
         if (make_tty_raw(tty_fd, old_stdin) == 0) {
-            tty_in_raw = 1;
+            tty_in_raw.store(true);
         }
-    }
-
-    if (pthread_mutex_lock(&mutex) != 0) {
-        PLOGE("pthread_mutex_lock");
     }
 
     auto called = std::make_shared<std::atomic_bool>(false);
@@ -80,57 +85,55 @@ static jint RishTerminal_start(
 
         LOGI("remote exit");
 
-        if (tty_in_raw) {
-            if (restore_fd(tty_fd, old_stdin) == 0) {
-                tty_in_raw = 0;
-            }
+        if (tty_in_raw.exchange(false)) {
+            restore_fd(tty_fd, old_stdin);
         }
 
-        if (pthread_mutex_unlock(&mutex) != 0) {
-            PLOGE("pthread_mutex_unlock");
+        sem_post(&exit_sem);
+    };
+
+    // Done once both outputs are copied out: told by stdout alone, rish exited while stderr
+    // still had output to write, which was lost.
+    auto remaining = std::make_shared<std::atomic_int>(err_tty ? 1 : 2);
+    auto output_done = [=]() {
+        if (remaining->fetch_sub(1) == 1) {
+            func();
         }
     };
 
-    transfer_async(STDIN_FILENO, stdin_pipe/*, func*/);
-    transfer_async(stdout_pipe, STDOUT_FILENO, func);
+    transfer_async(STDIN_FILENO, stdin_pipe, nullptr, false, true);
+    transfer_async(stdout_pipe, STDOUT_FILENO, output_done, true, false);
     if (!err_tty) {
-        transfer_async(stderr_pipe, STDERR_FILENO/*, func*/);
+        transfer_async(stderr_pipe, STDERR_FILENO, output_done, true, false);
     }
-
-    auto sigwinch_handler = [](int) {
-        if (pthread_mutex_unlock(&winch_mutex) != 0) {
-            PLOGE("pthread_mutex_unlock");
-        }
-    };
-
-    signal(SIGWINCH, sigwinch_handler);
 
     return tty_fd;
 }
 
 static jlong RishTerminal_waitForWindowSizeChange(JNIEnv *, jclass, jint fd) {
-    if (pthread_mutex_lock(&winch_mutex) != 0) {
-        PLOGE("pthread_mutex_lock");
+    sigset_t winch;
+    sigemptyset(&winch);
+    sigaddset(&winch, SIGWINCH);
+    int sig = 0;
+    if (sigwait(&winch, &sig) != 0) {
+        PLOGE("sigwait SIGWINCH");
+        return -1;
     }
 
     return (jlong) getWindowSize(fd);
 }
 
 static void RishTerminal_waitForProcessExit(JNIEnv *, jclass) {
-    if (pthread_mutex_lock(&mutex) != 0) {
-        PLOGE("pthread_mutex_lock");
-    }
-
-    if (pthread_mutex_unlock(&mutex) != 0) {
-        PLOGE("pthread_mutex_unlock");
-    }
+    TEMP_FAILURE_RETRY(sem_wait(&exit_sem));
 }
 
 int rikka_rish_RishTerminal_registerNatives(JNIEnv *env) {
-    pthread_mutex_init(&mutex, nullptr);
-    pthread_mutex_init(&winch_mutex, nullptr);
+    sem_init(&exit_sem, 0, 0);
 
     auto clazz = env->FindClass("rikka/rish/RishTerminal");
+    if (clazz == nullptr) {
+        return JNI_ERR;
+    }
     JNINativeMethod methods[] = {
             {"prepare",                 "()B",     (void *) RishTerminal_prepare},
             {"start",                   "(BIII)I", (void *) RishTerminal_start},

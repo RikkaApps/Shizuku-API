@@ -30,6 +30,9 @@ public class ShizukuApiConstants {
     @RestrictTo(LIBRARY_GROUP_PREFIX)
     public static final String USER_SERVICE_ARG_TOKEN = "shizuku:user-service-arg-token";
 
+    /** The pid of the user service process, sent by Shizuku's own starter with its binder. */
+    public static final String USER_SERVICE_ARG_PID = "shizuku:user-service-arg-pid";
+
     // bind application
     public static final String BIND_APPLICATION_SERVER_VERSION = "shizuku:attach-reply-version";
     public static final String BIND_APPLICATION_SERVER_PATCH_VERSION = "shizuku:attach-reply-patch-version";

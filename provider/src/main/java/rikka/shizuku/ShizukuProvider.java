@@ -9,9 +9,11 @@ import android.content.IntentFilter;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Process;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -108,6 +110,16 @@ public class ShizukuProvider extends ContentProvider {
     }
 
     /**
+     * The receiver a non-provider process listens on, held once per process.
+     *
+     * Registering a fresh one on every call leaked every earlier one: they were never
+     * unregistered, so a process that asked twice - an Application that calls this in
+     * `onCreate` and again after a reconnect - kept adding receivers that each delivered the
+     * same binder to the same static. One registration answers all of them.
+     */
+    private static BroadcastReceiver receiver;
+
+    /**
      * Require binder for non-provider process, should have {@link #enableMultiProcessSupport(boolean)} called first.
      *
      * @param context Context
@@ -119,23 +131,43 @@ public class ShizukuProvider extends ContentProvider {
 
         Log.d(TAG, "request binder in non-provider process");
 
-        BroadcastReceiver receiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                BinderContainer container = intent.getParcelableExtra(EXTRA_BINDER);
-                if (container != null && container.binder != null) {
-                    Log.i(TAG, "binder received from broadcast");
-                    Shizuku.onBinderReceived(container.binder, context.getPackageName());
+        synchronized (ShizukuProvider.class) {
+            if (receiver == null) {
+                receiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                            // Pre-API 33 dynamic receivers without a signature permission can be sent
+                            // spoofed broadcasts by other apps; query our own ContentProvider instead.
+                            fetchBinderFromProvider(context);
+                            return;
+                        }
+                        intent.setExtrasClassLoader(BinderContainer.class.getClassLoader());
+                        BinderContainer container = intent.getParcelableExtra(EXTRA_BINDER);
+                        if (container != null && container.binder != null) {
+                            Log.i(TAG, "binder received from broadcast");
+                            Shizuku.onBinderReceived(container.binder, context.getPackageName());
+                        }
+                    }
+                };
+
+                // The application context, not the one handed in: an Activity's context would keep
+                // the activity alive for as long as the process lives, which is every activity that
+                // ever asked.
+                Context app = context.getApplicationContext() != null
+                        ? context.getApplicationContext() : context;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED), Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    app.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED));
                 }
             }
-        };
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED), Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            context.registerReceiver(receiver, new IntentFilter(ACTION_BINDER_RECEIVED));
         }
 
+        fetchBinderFromProvider(context);
+    }
+
+    private static void fetchBinderFromProvider(@NonNull Context context) {
         Bundle reply;
         try {
             reply = context.getContentResolver().call(Uri.parse("content://" + context.getPackageName() + ".shizuku"),
@@ -180,6 +212,19 @@ public class ShizukuProvider extends ContentProvider {
     @Nullable
     @Override
     public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
+        // Each method from those that use it only: the binder is sent by the server, which
+        // runs as root or shell, and asked for by this app's other processes. Any of them could
+        // call either before, so a system app could send a binder of its own, and shell could
+        // take a root server's binder from any app.
+        int callingUid = Binder.getCallingUid();
+        if (METHOD_SEND_BINDER.equals(method)) {
+            if (callingUid != 0 && callingUid != 2000) {
+                throw new SecurityException("Unauthorized caller uid " + callingUid);
+            }
+        } else if (callingUid != Process.myUid()) {
+            throw new SecurityException("Unauthorized caller uid " + callingUid);
+        }
+
         if (Sui.isSui()) {
             Log.w(TAG, "Provider called when Sui is available. Are you using Shizuku and Sui at the same time?");
             return new Bundle();
@@ -194,7 +239,7 @@ public class ShizukuProvider extends ContentProvider {
         Bundle reply = new Bundle();
         switch (method) {
             case METHOD_SEND_BINDER: {
-                handleSendBinder(extras);
+                handleSendBinder(extras, callingUid);
                 break;
             }
             case METHOD_GET_BINDER: {
@@ -207,8 +252,26 @@ public class ShizukuProvider extends ContentProvider {
         return reply;
     }
 
-    private void handleSendBinder(@NonNull Bundle extras) {
-        if (Shizuku.pingBinder()) {
+    /** Who sent the binder held now, for [handleSendBinder]. */
+    private static volatile int sBinderSenderUid = -1;
+
+    /**
+     * One binder sent at a time: two at once, from shell and root, both passed the check below
+     * and the second one taken could be shell's, recorded as root's.
+     */
+    private static final Object SEND_BINDER_LOCK = new Object();
+
+    private void handleSendBinder(@NonNull Bundle extras, int callingUid) {
+        synchronized (SEND_BINDER_LOCK) {
+            handleSendBinderLocked(extras, callingUid);
+        }
+    }
+
+    private void handleSendBinderLocked(@NonNull Bundle extras, int callingUid) {
+        // A living binder is kept, except one sent by another uid than root's when root sends
+        // one: shell may call here too, and the first binder sent was the one taken, so a
+        // process of shell's that sent one before a root server did kept the real one out.
+        if (Shizuku.pingBinder() && !(callingUid == 0 && sBinderSenderUid != 0)) {
             Log.d(TAG, "sendBinder is called when already a living binder");
             return;
         }
@@ -217,7 +280,12 @@ public class ShizukuProvider extends ContentProvider {
         if (container != null && container.binder != null) {
             Log.d(TAG, "binder received");
 
-            Shizuku.onBinderReceived(container.binder, getContext().getPackageName());
+            // Recorded, and passed on, only once taken: a dead binder sent by root was not
+            // taken, and recorded as root's, it kept out the next binder root sent.
+            if (!Shizuku.onBinderReceived(container.binder, getContext().getPackageName())) {
+                return;
+            }
+            sBinderSenderUid = callingUid;
 
             if (enableMultiProcess) {
                 Log.d(TAG, "broadcast binder");

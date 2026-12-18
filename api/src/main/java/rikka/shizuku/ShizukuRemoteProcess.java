@@ -1,5 +1,6 @@
 package rikka.shizuku;
 
+import android.os.DeadObjectException;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
@@ -22,29 +23,55 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     private static final String TAG = "ShizukuRemoteProcess";
 
-    private IRemoteProcess remote;
+    /**
+     * Never cleared, also not when the remote process dies: a call on a dead binder fails with a
+     * RemoteException that every method here handles, while a field cleared from a binder thread
+     * failed with a NullPointerException in whichever method was running.
+     */
+    private final IRemoteProcess remote;
     private OutputStream os;
     private InputStream is;
+    private InputStream es;
+
+    private volatile IBinder.DeathRecipient deathRecipient;
 
     ShizukuRemoteProcess(IRemoteProcess remote) {
         this.remote = remote;
-        try {
-            this.remote.asBinder().linkToDeath((IBinder.DeathRecipient) () -> {
-                this.remote = null;
-                Log.v(TAG, "remote process is dead");
 
-                CACHE.remove(ShizukuRemoteProcess.this);
-            }, 0);
+        // The reference to the binder object must be hold. Added before the death is listened for,
+        // or a process that dies in between would be removed first and then stay in here.
+        CACHE.add(this);
+
+        // Held by this object, which the cache holds: recent Android versions may hold a death
+        // recipient only weakly, and once collected this object would stay in the cache for good.
+        deathRecipient = () -> {
+            Log.v(TAG, "remote process is dead");
+
+            CACHE.remove(ShizukuRemoteProcess.this);
+        };
+        try {
+            this.remote.asBinder().linkToDeath(deathRecipient, 0);
         } catch (RemoteException e) {
             Log.e(TAG, "linkToDeath", e);
+            CACHE.remove(this);
         }
+    }
 
-        // The reference to the binder object must be hold
-        CACHE.add(this);
+    /** Takes this out of the cache, and stops watching for the remote's death, now done with. */
+    private void release() {
+        CACHE.remove(this);
+        IBinder.DeathRecipient recipient = deathRecipient;
+        if (recipient != null) {
+            deathRecipient = null;
+            try {
+                remote.asBinder().unlinkToDeath(recipient, 0);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @Override
-    public OutputStream getOutputStream() {
+    public synchronized OutputStream getOutputStream() {
         if (os == null) {
             try {
                 os = new ParcelFileDescriptor.AutoCloseOutputStream(remote.getOutputStream());
@@ -56,7 +83,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     }
 
     @Override
-    public InputStream getInputStream() {
+    public synchronized InputStream getInputStream() {
         if (is == null) {
             try {
                 is = new ParcelFileDescriptor.AutoCloseInputStream(remote.getInputStream());
@@ -68,18 +95,38 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     }
 
     @Override
-    public InputStream getErrorStream() {
-        try {
-            return new ParcelFileDescriptor.AutoCloseInputStream(remote.getErrorStream());
-        } catch (RemoteException e) {
-            throw new RuntimeException(e);
+    public synchronized InputStream getErrorStream() {
+        if (es == null) {
+            try {
+                es = new ParcelFileDescriptor.AutoCloseInputStream(remote.getErrorStream());
+            } catch (RemoteException e) {
+                throw new RuntimeException(e);
+            }
         }
+        return es;
     }
 
+    /** How long to sleep between two looks at the remote process, at most. */
+    private static final long POLL_MAX_MS = 200;
+
+    /**
+     * Waits for the process to end.
+     * <p>
+     * Asked at intervals rather than with one blocking call: a blocking call keeps one of the
+     * server's few binder threads for as long as the process runs, and once a handful of apps
+     * wait on long commands, the server stops answering anyone.
+     */
     @Override
     public int waitFor() throws InterruptedException {
         try {
-            return remote.waitFor();
+            long sleep = 5;
+            while (remote.alive()) {
+                Thread.sleep(sleep);
+                sleep = Math.min(sleep * 2, POLL_MAX_MS);
+            }
+            int code = remote.exitValue();
+            release();
+            return code;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -88,7 +135,12 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     @Override
     public int exitValue() {
         try {
-            return remote.exitValue();
+            // Throws while the process runs. Ended, it is done with: an app that asks alive() and
+            // exitValue() rather than waiting would otherwise leave it in the cache for good,
+            // with the server's side of it.
+            int code = remote.exitValue();
+            release();
+            return code;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -96,8 +148,12 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     @Override
     public void destroy() {
+        release();
         try {
             remote.destroy();
+        } catch (DeadObjectException e) {
+            // The server is gone, and the process with it.
+            Log.v(TAG, "destroy: remote process is already dead");
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
@@ -105,15 +161,34 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     public boolean alive() {
         try {
-            return remote.alive();
+            boolean alive = remote.alive();
+            if (!alive) {
+                release();
+            }
+            return alive;
+        } catch (DeadObjectException e) {
+            release();
+            return false;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }
     }
 
+    /** Like {@link #waitFor()}, asked at intervals, for at most {@code timeout}. */
     public boolean waitForTimeout(long timeout, TimeUnit unit) throws InterruptedException {
         try {
-            return remote.waitForTimeout(timeout, unit.toString());
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            long sleep = 5;
+            while (remote.alive()) {
+                long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (left <= 0) {
+                    return false;
+                }
+                Thread.sleep(Math.min(sleep, left));
+                sleep = Math.min(sleep * 2, POLL_MAX_MS);
+            }
+            release();
+            return true;
         } catch (RemoteException e) {
             throw new RuntimeException(e);
         }

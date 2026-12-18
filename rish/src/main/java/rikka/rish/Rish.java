@@ -2,7 +2,6 @@ package rikka.rish;
 
 import android.util.Log;
 
-import java.util.Arrays;
 
 public class Rish {
 
@@ -36,7 +35,9 @@ public class Rish {
     }
 
     public void start(String[] args) {
-        Log.d(TAG, "args: " + Arrays.toString(args));
+        // Their number only: arguments can hold passwords and tokens, and the log is read by more
+        // than this app.
+        Log.d(TAG, "starting with " + args.length + " argument(s)");
         startShell(args, false);
     }
 }
