@@ -73,7 +73,9 @@ final class UserServiceDestroyer {
         // does not exit when asked gets.
         if (pid > 0) {
             KILLS.schedule(() -> {
-                if (!binder.isBinderAlive()) {
+                // The proxy learns of a death only through a call or an obituary, so a service that
+                // exited may still look alive here: its process says.
+                if (!binder.isBinderAlive() || ProcessTree.hasEnded(pid)) {
                     return;
                 }
                 // The pid was sent with the binder: killed only if the server started it.

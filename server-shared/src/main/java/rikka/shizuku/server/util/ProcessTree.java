@@ -306,6 +306,20 @@ public final class ProcessTree {
         return result;
     }
 
+    /** Whether [pid] is gone, or a zombie waiting to be reaped. */
+    public static boolean hasEnded(int pid) {
+        String stat = read(new File("/proc/" + pid + "/stat"), 1024);
+        if (stat == null) {
+            return true;
+        }
+        int end = stat.lastIndexOf(')');
+        if (end < 0 || end + 2 >= stat.length()) {
+            return false;
+        }
+        char state = stat.charAt(end + 2);
+        return state == 'Z' || state == 'X';
+    }
+
     /** The parent pid from /proc/<pid>/stat, or -1. The name in it may hold spaces and ')'. */
     private static int parentOf(File procEntry) {
         try {
