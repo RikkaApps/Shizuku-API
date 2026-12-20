@@ -11,6 +11,9 @@ public class RishHost {
 
     private static final String TAG = "RishHost";
 
+    /** Debug lines only when asked for with setprop log.tag.<TAG> DEBUG. */
+    private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
+
     /** Of a process that ended in a way nobody could tell. */
     private static final int EXIT_CODE_UNKNOWN = 255;
 
@@ -109,7 +112,7 @@ public class RishHost {
      * Fork and execute, start transfer threads.
      */
     public void start() {
-        Log.d(TAG, "start");
+        if (DEBUG) Log.d(TAG, "start");
 
 
         byte[] argBlock;
@@ -188,7 +191,7 @@ public class RishHost {
     }
 
     public void setWindowSize(long size) {
-        Log.d(TAG, "setWindowSize");
+        if (DEBUG) Log.d(TAG, "setWindowSize");
 
         setWindowSize(pid, size);
     }

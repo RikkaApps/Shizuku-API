@@ -22,6 +22,9 @@ public abstract class RishService {
 
     private static final String TAG = "RishService";
 
+    /** Debug lines only when asked for with setprop log.tag.<TAG> DEBUG. */
+    private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
+
     /**
      * By the client's uid and pid (see [clientKey]). An ended one stays until its exit code has
      * been asked for.
@@ -92,13 +95,13 @@ public abstract class RishService {
         host.start();
         RUNNING.add(host);
         HOSTS.put(client, host);
-        Log.d(TAG, "Forked " + host.getPid());
+        if (DEBUG) Log.d(TAG, "Forked " + host.getPid());
     }
 
     private void setWindowSize(long size) {
         RishHost host = HOSTS.get(clientKey());
         if (host == null) {
-            Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
+            if (DEBUG) Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
             return;
         }
 
@@ -110,7 +113,7 @@ public abstract class RishService {
 
         RishHost host = HOSTS.get(client);
         if (host == null) {
-            Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
+            if (DEBUG) Log.d(TAG, "Not existing host created by " + Binder.getCallingPid());
             return -1;
         }
 
@@ -182,7 +185,7 @@ public abstract class RishService {
 
     public boolean onTransact(int code, @NonNull Parcel data, @Nullable Parcel reply, int flags) {
         if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_createHost)) {
-            Log.d(TAG, "TRANSACTION_createHost");
+            if (DEBUG) Log.d(TAG, "TRANSACTION_createHost");
 
             enforceCallingPermission("createHost");
 
@@ -221,7 +224,7 @@ public abstract class RishService {
             reply.writeNoException();
             return true;
         } else if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize)) {
-            Log.d(TAG, "TRANSACTION_setWindowSize");
+            if (DEBUG) Log.d(TAG, "TRANSACTION_setWindowSize");
 
             enforceCallingPermission("setWindowSize");
 
@@ -233,7 +236,7 @@ public abstract class RishService {
             }
             return true;
         } else if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_getExitCode)) {
-            Log.d(TAG, "TRANSACTION_getExitCode");
+            if (DEBUG) Log.d(TAG, "TRANSACTION_getExitCode");
 
             enforceCallingPermission("getExitCode");
 
