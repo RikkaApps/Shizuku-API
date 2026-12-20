@@ -114,7 +114,7 @@ public class RishTerminal {
         try {
             data.writeInterfaceToken(RishConfig.getInterfaceToken());
             data.writeLong(size);
-            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize), data, null, 0);
+            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize), data, reply, 0);
             reply.readException();
         } finally {
             data.recycle();
@@ -130,7 +130,7 @@ public class RishTerminal {
 
         try {
             data.writeInterfaceToken(RishConfig.getInterfaceToken());
-            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_getExitCode), data, null, 0);
+            RishConfig.getBinder().transact(RishConfig.getTransactionCode(RishConfig.TRANSACTION_getExitCode), data, reply, 0);
             reply.readException();
             return reply.readInt();
         } finally {
@@ -144,7 +144,14 @@ public class RishTerminal {
 
         waitForProcessExit();
         try {
+            // The host fills in its exit code from a separate thread once waitpid()
+            // returns, and reports Integer.MAX_VALUE until then. The streams can close
+            // first, so ask again until it is set rather than returning the placeholder.
             exitCode = requestExitCode();
+            for (int i = 0; exitCode == Integer.MAX_VALUE && i < 500; i++) {
+                Thread.sleep(10);
+                exitCode = requestExitCode();
+            }
         } catch (Throwable e) {
             Log.w(TAG, Log.getStackTraceString(e));
             exitCode = -1;
