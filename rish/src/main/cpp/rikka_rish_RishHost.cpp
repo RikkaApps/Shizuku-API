@@ -6,6 +6,7 @@
 #include <cstring>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <android/log.h>
 #include <pthread.h>
 #include <cerrno>
@@ -19,6 +20,48 @@
 #include <vector>
 #include "logging.h"
 #include "pts.h"
+
+/**
+ * Closes every descriptor from [low] up, in a child between fork and exec. Read from
+ * /proc/self/fd with getdents64 into a buffer on the stack: the parent has other threads, and
+ * a child of such may call nothing that allocates. Descriptors the parent opened without
+ * O_CLOEXEC, which are other clients' pipes among others, are otherwise left open in it.
+ */
+static void close_fds_from(int low) {
+    struct linux_dirent64_ {
+        unsigned long long d_ino;
+        long long d_off;
+        unsigned short d_reclen;
+        unsigned char d_type;
+        char d_name[];
+    };
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) {
+        // No /proc: as far as the usual limit goes.
+        for (int fd = low; fd < 1024; fd++) close(fd);
+        return;
+    }
+    alignas(8) char buf[4096];
+    for (;;) {
+        long n = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (long off = 0; off < n;) {
+            auto *d = reinterpret_cast<linux_dirent64_ *>(buf + off);
+            off += d->d_reclen;
+            int fd = 0;
+            bool number = d->d_name[0] != '\0';
+            for (const char *p = d->d_name; *p; p++) {
+                if (*p < '0' || *p > '9') {
+                    number = false;
+                    break;
+                }
+                fd = fd * 10 + (*p - '0');
+            }
+            if (number && fd >= low && fd != dir) close(fd);
+        }
+    }
+    close(dir);
+}
 
 /**
  * A forked process that has not been waited for yet, and the descriptor its window size is set
@@ -396,6 +439,8 @@ static jint RishHost_startHost(
         closeFdIfOpen(stdin_read);
         closeFdIfOpen(stdout_write);
         closeFdIfOpen(stderr_write);
+        // Only the session's own: not the server's other descriptors.
+        close_fds_from(STDERR_FILENO + 1);
 
         if (!envv.empty()) {
             execvpe("/system/bin/sh", (char *const *) argv.data(), (char *const *) envv.data());
