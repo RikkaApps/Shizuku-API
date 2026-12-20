@@ -8,6 +8,8 @@ import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 
+import androidx.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -181,9 +183,18 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
      * purpose with {@code sh -c "... &"}.
      */
     public void destroyWithDescendants() {
+        destroyWithDescendants(null);
+    }
+
+    /** As [destroyWithDescendants], reading the tree from [snapshot] when there is one. */
+    public void destroyWithDescendants(@Nullable ProcessTree.Snapshot snapshot) {
         // Only while it runs: once it has ended and been reaped, its pid may be someone else's.
         if (isRunning()) {
-            ProcessTree.kill(pid);
+            if (snapshot != null) {
+                snapshot.kill(pid);
+            } else {
+                ProcessTree.kill(pid);
+            }
         }
         destroy();
     }

@@ -112,17 +112,26 @@ public abstract class Service<
     }
 
     public final void enforceCallingPermission(String func) {
+        enforceCallingPermissionForClient(func);
+    }
+
+    /**
+     * Checks the caller as [enforceCallingPermission] does, and returns its client record, or
+     * null when it has none, so that a caller which needs the record does not look it up again.
+     */
+    @Nullable
+    private ClientRecord enforceCallingPermissionForClient(String func) {
         int callingUid = Binder.getCallingUid();
         int callingPid = Binder.getCallingPid();
 
-        if (callingUid == OsUtils.getUid()) {
-            return;
-        }
-
         ClientRecord clientRecord = clientManager.findClient(callingUid, callingPid);
 
+        if (callingUid == OsUtils.getUid()) {
+            return clientRecord;
+        }
+
         if (checkCallerPermission(func, callingUid, callingPid, clientRecord)) {
-            return;
+            return clientRecord;
         }
 
         if (clientRecord == null) {
@@ -140,10 +149,11 @@ public abstract class Service<
             LOGGER.w(msg);
             throw new SecurityException(msg);
         }
+        return clientRecord;
     }
 
     public final void transactRemote(Parcel data, Parcel reply, int flags) throws RemoteException {
-        enforceCallingPermission("transactRemote");
+        ClientRecord clientRecord = enforceCallingPermissionForClient("transactRemote");
 
         IBinder targetBinder = data.readStrongBinder();
         int targetCode = data.readInt();
@@ -151,7 +161,6 @@ public abstract class Service<
 
         int callingUid = Binder.getCallingUid();
         int callingPid = Binder.getCallingPid();
-        ClientRecord clientRecord = clientManager.findClient(callingUid, callingPid);
 
         if (clientRecord != null && clientRecord.apiVersion >= 13) {
             targetFlags = data.readInt();
@@ -393,16 +402,18 @@ public abstract class Service<
                 }
             }
         }
+        List<Integer> rishPids = rishService.takeRunningPidsOfUid(uid);
+        // Who is whose parent is read once for all of them.
+        ProcessTree.Snapshot snapshot = toEnd.isEmpty() && rishPids.isEmpty() ? null : new ProcessTree.Snapshot();
         for (RemoteProcessHolder holder : toEnd) {
             try {
-                holder.destroyWithDescendants();
+                holder.destroyWithDescendants(snapshot);
             } catch (Throwable e) {
                 LOGGER.w(e, "destroy a process of uid %d", uid);
             }
         }
-        List<Integer> rishPids = rishService.takeRunningPidsOfUid(uid);
         for (int pid : rishPids) {
-            ProcessTree.kill(pid);
+            snapshot.kill(pid);
         }
         // And what is left of them: background jobs whose parent has ended belong to init now,
         // and are found by the mark they inherited.

@@ -352,6 +352,12 @@ public abstract class UserServiceManager {
     private void destroyOrphanBinder(IBinder binder, int pid) {
         // As for a record's service, without waiting on it: the caller is a binder thread, and
         // for the manager, the one thread that attaches every app's services.
+        // Only for a process the server started for an app: anything else of the server's uid
+        // could attach a binder here that never answers, and keep a thread for each.
+        if (pid <= 0 || !ProcessTree.isStartedForApp(pid)) {
+            LOGGER.w("Orphaned user service from pid %d, which the server did not start: not asked to stop", pid);
+            return;
+        }
         UserServiceDestroyer.destroy(binder, pid, "Orphaned user service");
     }
 

@@ -6,10 +6,12 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
 
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
-import rikka.shizuku.server.util.HandlerUtil;
 import rikka.shizuku.server.util.Logger;
 import rikka.shizuku.server.util.ProcessTree;
 
@@ -32,14 +34,28 @@ final class UserServiceDestroyer {
     static final long GRACE_MS = 5000;
 
     /**
-     * A thread for each request under way: one service that never answers keeps its own, not
-     * the next one's.
+     * A few threads for the requests: one service that never answers keeps one, not the next
+     * one's. Bounded, with a short queue: services that never answer could otherwise hold a
+     * thread each for good. A request dropped when all are taken loses nothing the kill below
+     * does not do.
      */
-    private static final ExecutorService REQUESTS = Executors.newCachedThreadPool(r -> {
+    private static final ThreadPoolExecutor REQUESTS = new ThreadPoolExecutor(
+            4, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16), r -> {
         Thread thread = new Thread(r, "user-service-destroy");
         thread.setDaemon(true);
         return thread;
+    }, (r, executor) -> LOGGER.w("Too many user services did not answer; a stop request is dropped"));
+
+    /** The kills after [GRACE_MS]: reading /proc for them is kept off the main thread. */
+    private static final ScheduledExecutorService KILLS = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "user-service-kill");
+        thread.setDaemon(true);
+        return thread;
     });
+
+    static {
+        REQUESTS.allowCoreThreadTimeOut(true);
+    }
 
     private UserServiceDestroyer() {
     }
@@ -56,7 +72,7 @@ final class UserServiceDestroyer {
         // Scheduled first, whatever the request below does: the kill is what a service that
         // does not exit when asked gets.
         if (pid > 0) {
-            HandlerUtil.getMainHandler().postDelayed(() -> {
+            KILLS.schedule(() -> {
                 if (!binder.isBinderAlive()) {
                     return;
                 }
@@ -67,7 +83,7 @@ final class UserServiceDestroyer {
                 } else {
                     LOGGER.w("%s did not exit when asked; pid %d is not a user service, not killed", what, pid);
                 }
-            }, GRACE_MS);
+            }, GRACE_MS, TimeUnit.MILLISECONDS);
         }
 
         REQUESTS.execute(() -> {

@@ -209,36 +209,59 @@ public final class ProcessTree {
      * Kills [pid] and all of its descendants that run as this process's uid, with SIGKILL.
      * <p>
      * The whole tree is read first, then killed: a parent killed first would hand its children
-     * to init, and they could not be found through it anymore.
+     * to init, and they could not be found through it anymore. Reads all of /proc: to end
+     * several trees at once, take one [Snapshot] and kill each through it.
      */
     public static void kill(int pid) {
-        int myPid = Os.getpid();
-        // Never init, and never the server: one of its ancestors would reach it through here.
-        if (pid <= 1 || pid == myPid) {
+        if (pid <= 1 || pid == Os.getpid()) {
             return;
         }
-        int myUid = Os.getuid();
-        List<Integer> tree = new ArrayList<>();
-        tree.add(pid);
-        tree.addAll(descendantsOf(pid));
-        for (int p : tree) {
-            if (p <= 1 || p == myPid) {
-                continue;
+        new Snapshot().kill(pid);
+    }
+
+    /**
+     * Who is whose parent, read from /proc once. A revoke ends many processes, and reading all
+     * of /proc for each one was most of its cost.
+     */
+    public static final class Snapshot {
+
+        private final Map<Integer, List<Integer>> children = readChildren();
+
+        /** As [ProcessTree.kill], with the parents as they were when this was taken. */
+        public void kill(int pid) {
+            int myPid = Os.getpid();
+            // Never init, and never the server: one of its ancestors would reach it through here.
+            if (pid <= 1 || pid == myPid) {
+                return;
             }
-            // Not one that runs as someone else (su, run-as): not ours to end.
-            if (uidOf(p) != myUid) {
-                continue;
-            }
-            try {
-                Os.kill(p, OsConstants.SIGKILL);
-            } catch (Throwable ignored) {
-                // Gone already.
+            int myUid = Os.getuid();
+            List<Integer> tree = new ArrayList<>();
+            tree.add(pid);
+            tree.addAll(descendantsOf(children, pid));
+            for (int p : tree) {
+                if (p <= 1 || p == myPid) {
+                    continue;
+                }
+                // Not one that runs as someone else (su, run-as): not ours to end.
+                if (uidOf(p) != myUid) {
+                    continue;
+                }
+                try {
+                    Os.kill(p, OsConstants.SIGKILL);
+                } catch (Throwable ignored) {
+                    // Gone already.
+                }
             }
         }
     }
 
     /** Every process below [pid], read from /proc. */
     static List<Integer> descendantsOf(int pid) {
+        return descendantsOf(readChildren(), pid);
+    }
+
+    /** Each pid's children, from every /proc/<pid>/stat. */
+    private static Map<Integer, List<Integer>> readChildren() {
         Map<Integer, List<Integer>> children = new HashMap<>();
         File[] entries = new File("/proc").listFiles();
         if (entries != null) {
@@ -258,10 +281,15 @@ public final class ProcessTree {
                 }
             }
         }
+        return children;
+    }
 
+    private static List<Integer> descendantsOf(Map<Integer, List<Integer>> children, int pid) {
         List<Integer> result = new ArrayList<>();
+        java.util.Set<Integer> seen = new java.util.HashSet<>();
         List<Integer> queue = new ArrayList<>();
         queue.add(pid);
+        seen.add(pid);
         for (int i = 0; i < queue.size(); i++) {
             List<Integer> list = children.get(queue.get(i));
             if (list == null) {
@@ -269,7 +297,7 @@ public final class ProcessTree {
             }
             for (int child : list) {
                 // A loop in what was read while processes came and went must not run forever.
-                if (!result.contains(child) && child != pid) {
+                if (seen.add(child)) {
                     result.add(child);
                     queue.add(child);
                 }
