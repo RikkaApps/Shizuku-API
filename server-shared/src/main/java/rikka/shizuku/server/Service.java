@@ -1,5 +1,6 @@
 package rikka.shizuku.server;
 
+import android.content.ComponentName;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -279,7 +280,21 @@ public abstract class Service<
         } else {
             callingApiVersion = clientRecord.apiVersion;
         }
-        return userServiceManager.addUserService(conn, options, callingApiVersion);
+        int result = userServiceManager.addUserService(conn, options, callingApiVersion);
+        try {
+            enforceCallingPermission("addUserService");
+        } catch (SecurityException e) {
+            // Revoked since the check above, and the revoke may have looked for this app's
+            // services before this one was there. The package is the caller's own: it was
+            // checked when the service was added.
+            ComponentName component = options.getParcelable(ShizukuApiConstants.USER_SERVICE_ARG_COMPONENT);
+            if (component != null) {
+                userServiceManager.removeUserServicesForPackage(
+                        UserHandleCompat.getUserId(callingUid), component.getPackageName());
+            }
+            throw e;
+        }
+        return result;
     }
 
     @Override
@@ -377,6 +392,17 @@ public abstract class Service<
                 }
             }
             processes.add(holder);
+        }
+        try {
+            enforceCallingPermission("newProcess");
+        } catch (SecurityException e) {
+            // Revoked since the check above, and the revoke may have looked for this app's
+            // processes before this one was there.
+            synchronized (processes) {
+                processes.remove(holder);
+            }
+            holder.destroyWithDescendants();
+            throw e;
         }
         return holder;
     }

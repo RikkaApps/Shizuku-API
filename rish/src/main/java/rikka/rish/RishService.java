@@ -4,7 +4,9 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -96,6 +98,29 @@ public abstract class RishService {
         RUNNING.add(host);
         HOSTS.put(client, host);
         if (DEBUG) Log.d(TAG, "Forked " + host.getPid());
+        try {
+            enforceCallingPermission("createHost");
+        } catch (SecurityException e) {
+            // Revoked since the check before this, and the revoke may have looked for this app's
+            // sessions before this one was there.
+            RUNNING.remove(host);
+            HOSTS.remove(client, host);
+            if (host.isRunning()) {
+                killSession(host.getPid());
+            }
+            throw e;
+        }
+    }
+
+    /** Ends a session just started: its shell, and what it has started in its own group. */
+    private static void killSession(int pid) {
+        for (int target : new int[]{-pid, pid}) {
+            try {
+                Os.kill(target, OsConstants.SIGKILL);
+            } catch (ErrnoException ignored) {
+                // Not a group of its own yet, or gone already.
+            }
+        }
     }
 
     private void setWindowSize(long size) {

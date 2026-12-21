@@ -12,6 +12,7 @@ import android.util.Pair;
 
 import androidx.annotation.Nullable;
 
+import java.lang.reflect.Constructor;
 import dev.rikka.tools.refine.Refine;
 
 public class UserService {
@@ -57,14 +58,17 @@ public class UserService {
                     .createPackageContextAsUser(pkg, flags, userHandle);
             ClassLoader classLoader = context.getClassLoader();
             Class<?> serviceClass = classLoader.loadClass(cls);
+            Constructor<?> withContext;
             try {
-                var constructorWithContext = serviceClass.getConstructor(Context.class);
-                var service = (IBinder) constructorWithContext.newInstance(context);
-                return new Pair<>(service, token);
-            } catch (ReflectiveOperationException ignored) {
+                withContext = serviceClass.getConstructor(Context.class);
+            } catch (NoSuchMethodException e) {
+                withContext = null;
             }
-            var constructor = serviceClass.getConstructor();
-            var service = (IBinder) constructor.newInstance();
+            // Outside the try: what a constructor throws is the reason the service does not
+            // start, and not a sign that the class has no such constructor.
+            var service = (IBinder) (withContext != null
+                    ? withContext.newInstance(context)
+                    : serviceClass.getConstructor().newInstance());
             return new Pair<>(service, token);
         } catch (Throwable tr) {
             Log.e(TAG, String.format("unable to start service %s/%s...", pkg, cls), tr);
