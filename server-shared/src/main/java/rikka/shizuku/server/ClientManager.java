@@ -13,7 +13,7 @@ import rikka.shizuku.server.util.Logger;
 
 public class ClientManager<ConfigMgr extends ConfigManager> {
 
-    protected static final Logger LOGGER = new Logger("UserServiceRecord");
+    protected static final Logger LOGGER = new Logger("ClientManager");
 
     private final ConfigMgr configManager;
     private final Map<Long, ClientRecord> clientRecords = new ConcurrentHashMap<>();

@@ -1,5 +1,6 @@
 package rikka.shizuku;
 
+import android.os.Binder;
 import android.os.DeadObjectException;
 import android.os.IBinder;
 import android.os.Parcel;
@@ -13,6 +14,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import moe.shizuku.server.IRemoteProcess;
@@ -35,6 +37,12 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
 
     private volatile IBinder.DeathRecipient deathRecipient;
 
+    /** Released when the server says the process has ended, or is gone itself. */
+    private final CountDownLatch exited = new CountDownLatch(1);
+    /** What the server calls then. Asked for once, and held here for as long as this is. */
+    private IBinder exitCallback;
+    private boolean exitCallbackTaken;
+
     ShizukuRemoteProcess(IRemoteProcess remote) {
         this.remote = remote;
 
@@ -48,6 +56,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
             Log.v(TAG, "remote process is dead");
 
             CACHE.remove(ShizukuRemoteProcess.this);
+            exited.countDown();
         };
         try {
             this.remote.asBinder().linkToDeath(deathRecipient, 0);
@@ -109,20 +118,58 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
     /** How long to sleep between two looks at the remote process, at most. */
     private static final long POLL_MAX_MS = 200;
 
+    /** As [POLL_MAX_MS], when the server tells of the end: only in case that gets lost. */
+    private static final long CALLBACK_POLL_MS = 30 * 1000;
+
+    /** Whether the server will release [exited] at the end of the process; asked of it once. */
+    private synchronized boolean notifiedOfExit() {
+        if (exitCallback == null) {
+            exitCallback = new Binder() {
+                @Override
+                protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                    if (code == IBinder.FIRST_CALL_TRANSACTION) {
+                        exited.countDown();
+                        return true;
+                    }
+                    return super.onTransact(code, data, reply, flags);
+                }
+            };
+            try {
+                exitCallbackTaken = remote.notifyExit(exitCallback);
+            } catch (Throwable e) {
+                Log.v(TAG, "notifyExit", e);
+            }
+        }
+        return exitCallbackTaken;
+    }
+
+    /**
+     * Waits a moment for the process to end, [leftMs] at most; [sleep] is how long the last wait
+     * was. A command that ends at once is looked at a few times, and the server is asked to tell
+     * of the end only of one that goes on. An older server can't: it is asked again and again.
+     */
+    private long pause(long sleep, long leftMs) throws InterruptedException {
+        if (sleep >= 40 && notifiedOfExit() && exited.getCount() > 0) {
+            exited.await(Math.min(CALLBACK_POLL_MS, leftMs), TimeUnit.MILLISECONDS);
+            return sleep;
+        }
+        Thread.sleep(Math.min(sleep, leftMs));
+        return Math.min(sleep * 2, POLL_MAX_MS);
+    }
+
     /**
      * Waits for the process to end.
      * <p>
-     * Asked at intervals rather than with one blocking call: a blocking call keeps one of the
-     * server's few binder threads for as long as the process runs, and once a handful of apps
-     * wait on long commands, the server stops answering anyone.
+     * Told by the server, or asked at intervals, rather than with one blocking call: a blocking
+     * call keeps one of the server's few binder threads for as long as the process runs, and once
+     * a handful of apps wait on long commands, the server stops answering anyone.
      */
     @Override
     public int waitFor() throws InterruptedException {
         try {
             long sleep = 5;
             while (remote.alive()) {
-                Thread.sleep(sleep);
-                sleep = Math.min(sleep * 2, POLL_MAX_MS);
+                sleep = pause(sleep, Long.MAX_VALUE);
             }
             int code = remote.exitValue();
             release();
@@ -174,7 +221,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
         }
     }
 
-    /** Like {@link #waitFor()}, asked at intervals, for at most {@code timeout}. */
+    /** Like {@link #waitFor()}, for at most {@code timeout}. */
     public boolean waitForTimeout(long timeout, TimeUnit unit) throws InterruptedException {
         try {
             long deadline = System.nanoTime() + unit.toNanos(timeout);
@@ -184,8 +231,7 @@ public class ShizukuRemoteProcess extends Process implements Parcelable {
                 if (left <= 0) {
                     return false;
                 }
-                Thread.sleep(Math.min(sleep, left));
-                sleep = Math.min(sleep * 2, POLL_MAX_MS);
+                sleep = pause(sleep, left);
             }
             release();
             return true;

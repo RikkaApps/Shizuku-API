@@ -72,10 +72,6 @@ public abstract class UserServiceManager {
     }
 
     /**
-     * The key of a service. The user is part of it: the same package in a work profile is another
-     * app, with another uid and its own services.
-     */
-    /**
      * A null check that stays in a minified build: the manager's R8 rules may take away a call to
      * Objects.requireNonNull whose result is unused, and these guard what apps send.
      */
@@ -85,6 +81,10 @@ public abstract class UserServiceManager {
         }
     }
 
+    /**
+     * The key of a service. The user is part of it: the same package in a work profile is another
+     * app, with another uid and its own services.
+     */
     private static String serviceKey(int userId, String packageName, String tag, String className) {
         return packageKey(userId, packageName) + ":" + (tag != null ? tag : className);
     }

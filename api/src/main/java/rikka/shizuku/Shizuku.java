@@ -176,11 +176,11 @@ public class Shizuku {
         return result;
     }
 
-    @RestrictTo(LIBRARY_GROUP_PREFIX)
     /**
      * Takes [newBinder] as the server's. Returns whether it is the binder held now: false for
      * one that arrived dead, which is not taken.
      */
+    @RestrictTo(LIBRARY_GROUP_PREFIX)
     public static boolean onBinderReceived(@Nullable IBinder newBinder, String packageName) {
         synchronized (BINDER_LOCK) {
             if (binder == newBinder) return newBinder != null;

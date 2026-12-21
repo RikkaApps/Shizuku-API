@@ -5,6 +5,7 @@ import rikka.shizuku.server.util.ProcessTree;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 
@@ -215,6 +216,43 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         } catch (Throwable ignored) {
         }
         process.destroy();
+    }
+
+    private boolean exitNotified;
+
+    @Override
+    public boolean notifyExit(IBinder callback) {
+        if (callback == null) return false;
+        synchronized (this) {
+            // One thread for each process at most.
+            if (exitNotified) return false;
+            exitNotified = true;
+        }
+        try {
+            Thread thread = new Thread(null, () -> {
+                while (true) {
+                    try {
+                        process.waitFor();
+                        break;
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+                Parcel data = Parcel.obtain();
+                try {
+                    callback.transact(IBinder.FIRST_CALL_TRANSACTION, data, null, IBinder.FLAG_ONEWAY);
+                } catch (Throwable ignored) {
+                    // The app is gone.
+                } finally {
+                    data.recycle();
+                }
+            }, "process-exit-" + pid, 64 * 1024);
+            thread.setDaemon(true);
+            thread.start();
+            return true;
+        } catch (Throwable e) {
+            LOGGER.w(e, "notifyExit");
+            return false;
+        }
     }
 
     private boolean isRunning() {
