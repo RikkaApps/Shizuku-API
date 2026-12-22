@@ -12,6 +12,7 @@ import static rikka.shizuku.ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE;
 
 import android.annotation.SuppressLint;
 import android.content.ComponentName;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.os.Binder;
 import android.os.Bundle;
@@ -164,7 +165,10 @@ public abstract class UserServiceManager {
         int versionCode = options.getInt(USER_SERVICE_ARG_VERSION_CODE, 1);
         String tag = options.getString(USER_SERVICE_ARG_TAG);
         String processNameSuffix = options.getString(USER_SERVICE_ARG_PROCESS_NAME);
-        boolean debug = options.getBoolean(USER_SERVICE_ARG_DEBUGGABLE, false);
+        // Only for an app that is debuggable itself: the debugger's port of its service runs any
+        // code with the server's privileges, which no released app needs to open.
+        boolean debug = options.getBoolean(USER_SERVICE_ARG_DEBUGGABLE, false)
+                && (packageInfo.applicationInfo.flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         boolean noCreate = options.getBoolean(USER_SERVICE_ARG_NO_CREATE, false);
         boolean daemon = options.getBoolean(USER_SERVICE_ARG_DAEMON, true);
         boolean use32Bits = options.getBoolean(USER_SERVICE_ARG_USE_32_BIT_APP_PROCESS, false);

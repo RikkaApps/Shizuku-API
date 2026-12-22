@@ -726,6 +726,7 @@ public class Shizuku {
 
         /**
          * Set if the service is debuggable. The process can be found when "Show all processes" is enabled.
+         * <p>Servers may ignore this for an app that is not debuggable itself.
          *
          * @param debuggable Debuggable
          */
