@@ -407,6 +407,35 @@ public abstract class Service<
         return holder;
     }
 
+    /**
+     * Ends the processes that [uid] started through [newProcess] from a process of its own that
+     * had not attached, once no process of the app is left. Those of one that had attached end
+     * with it, and these had nothing to end them.
+     */
+    protected void destroyProcessesWithoutOwner(int uid) {
+        List<RemoteProcessHolder> toEnd = new ArrayList<>();
+        synchronized (processes) {
+            Iterator<RemoteProcessHolder> it = processes.iterator();
+            while (it.hasNext()) {
+                RemoteProcessHolder holder = it.next();
+                if (holder.getOwnerUid() == uid && !holder.hasOwner()) {
+                    toEnd.add(holder);
+                    it.remove();
+                }
+            }
+        }
+        for (RemoteProcessHolder holder : toEnd) {
+            try {
+                if (holder.alive()) {
+                    LOGGER.i("destroy a process of uid %d, no process of which is left", uid);
+                    holder.destroy();
+                }
+            } catch (Throwable e) {
+                LOGGER.w(e, "destroy a process of uid %d", uid);
+            }
+        }
+    }
+
     /** Every process started through [newProcess] that may still run. */
     private final List<RemoteProcessHolder> processes = new ArrayList<>();
 

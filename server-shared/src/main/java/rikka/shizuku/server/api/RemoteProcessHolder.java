@@ -72,6 +72,11 @@ public class RemoteProcessHolder extends IRemoteProcess.Stub {
         }
     }
 
+    /** Whether the app's process that started it was known, and its death ends this one. */
+    public boolean hasOwner() {
+        return token != null;
+    }
+
     private synchronized void unlinkDeath() {
         DeathRecipient recipient = deathRecipient;
         if (token != null && recipient != null) {
