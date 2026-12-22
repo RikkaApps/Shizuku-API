@@ -874,6 +874,9 @@ public class Shizuku {
      * You need to implement a "destroy" method in your service,
      * or the service will not be killed.
      *
+     * @param conn   With {@code remove} false, the connection to remove, or null for all of this
+     *               process's connections to the service. The others stay connected, and a service
+     *               that is not a daemon ends once none is left.
      * @param remove Remove (kill) the remote user service.
      * @see Shizuku#bindUserService(UserServiceArgs, ServiceConnection)
      */
@@ -895,6 +898,12 @@ public class Shizuku {
              */
 
             ShizukuServiceConnection connection = ShizukuServiceConnections.get(args);
+
+            // The server knows one connection per service of this process, shared by all of its
+            // ServiceConnections: it goes with the last of them.
+            if (conn != null && !connection.removeConnection(conn)) {
+                return;
+            }
 
             /*
              * For newer versions of the server, we can just call removeUserService with remove=false.
