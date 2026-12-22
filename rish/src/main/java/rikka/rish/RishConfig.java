@@ -33,12 +33,42 @@ public class RishConfig {
         libraryPath = path;
     }
 
+    private static boolean libraryLoaded;
+
     @SuppressLint("UnsafeDynamicallyLoadedCode")
-    private static void loadLibrary() {
+    private static synchronized void loadLibrary() {
+        if (libraryLoaded) {
+            return;
+        }
         if (libraryPath == null) {
             System.loadLibrary("rish");
         } else {
-            System.load(libraryPath + "/librish.so");
+            try {
+                System.load(libraryPath + "/librish.so");
+            } catch (LinkageError e) {
+                try {
+                    System.loadLibrary("rish");
+                } catch (LinkageError ignored) {
+                    // The first says what is wrong with the library.
+                    throw e;
+                }
+            }
+        }
+        libraryLoaded = true;
+    }
+
+    /**
+     * Before a session: makes sure the library is there, trying once more if it could not be
+     * loaded when the server started.
+     *
+     * @throws IllegalStateException if it can't be loaded, which the client is told
+     */
+    static void requireLibrary() {
+        try {
+            loadLibrary();
+        } catch (LinkageError e) {
+            Log.e(TAG, "librish.so can't be loaded", e);
+            throw new IllegalStateException("rish can't run on this device: " + e.getMessage());
         }
     }
 
@@ -46,7 +76,14 @@ public class RishConfig {
         Log.d(TAG, "init (server) " + interfaceToken + " " + transactionCodeStart);
         RishConfig.interfaceToken = interfaceToken;
         RishConfig.transactionCodeStart = transactionCodeStart;
-        loadLibrary();
+        try {
+            // Now, while the files the server was started from are there: an update of the app
+            // takes them away.
+            loadLibrary();
+        } catch (LinkageError e) {
+            // Only rish needs it: without it the server ran for no app at all.
+            Log.e(TAG, "librish.so can't be loaded, rish will not work", e);
+        }
     }
 
     public static void init(IBinder binder, String interfaceToken, int transactionCodeStart) {

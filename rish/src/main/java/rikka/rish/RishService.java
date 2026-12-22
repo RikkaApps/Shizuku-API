@@ -63,6 +63,8 @@ public abstract class RishService {
             byte tty,
             ParcelFileDescriptor stdin, ParcelFileDescriptor stdout, ParcelFileDescriptor stderr) {
 
+        RishConfig.requireLibrary();
+
         long client = clientKey();
 
         // Termux app set PATH and LD_PRELOAD to Termux's internal path.
