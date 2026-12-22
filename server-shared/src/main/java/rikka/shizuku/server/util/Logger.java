@@ -29,8 +29,19 @@ public class Logger {
         }
     }
 
+    /**
+     * Info and above always; debug and verbose only when asked for with
+     * {@code setprop log.tag.<tag> DEBUG}. The server runs all day, and some of its debug lines
+     * come with every process state change of every app.
+     */
     public boolean isLoggable(String tag, int level) {
-        return true;
+        if (level >= Log.INFO) return true;
+        try {
+            return Log.isLoggable(tag, level);
+        } catch (IllegalArgumentException e) {
+            // A tag too long for the property, before Android 7.0.
+            return false;
+        }
     }
 
     public void v(String msg) {

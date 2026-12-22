@@ -3,7 +3,6 @@ package rikka.shizuku.server.util;
 import android.os.Handler;
 import android.os.Looper;
 
-import java.util.Objects;
 
 public class HandlerUtil {
 
@@ -14,7 +13,9 @@ public class HandlerUtil {
     }
 
     public static Handler getMainHandler() {
-        Objects.requireNonNull(mainHandler, "Please call setMainHandler first");
+        if (mainHandler == null) {
+            throw new IllegalStateException("Please call setMainHandler first");
+        }
         return HandlerUtil.mainHandler;
     }
 }

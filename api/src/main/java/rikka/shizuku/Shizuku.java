@@ -35,35 +35,56 @@ import moe.shizuku.server.IShizukuService;
 
 public class Shizuku {
 
-    private static IBinder binder;
-    private static IShizukuService service;
+    private static volatile IBinder binder;
+    private static volatile IShizukuService service;
 
-    private static int serverUid = -1;
-    private static int serverApiVersion = -1;
-    private static int serverPatchVersion = -1;
-    private static String serverContext = null;
-    private static boolean permissionGranted = false;
-    private static boolean shouldShowRequestPermissionRationale = false;
-    private static boolean preV11 = false;
-    private static boolean binderReady = false;
+    private static volatile int serverUid = -1;
+    private static volatile int serverApiVersion = -1;
+    private static volatile int serverPatchVersion = -1;
+    private static volatile String serverContext = null;
+    private static volatile boolean permissionGranted = false;
+    private static volatile boolean shouldShowRequestPermissionRationale = false;
+    private static volatile boolean preV11 = false;
+    /** Written from the binder thread that receives the server, read by every thread that
+     *  registers a sticky listener, so it has to be visible across them. */
+    private static volatile boolean binderReady = false;
 
-    private static final IShizukuApplication SHIZUKU_APPLICATION = new IShizukuApplication.Stub() {
+    /**
+     * What the server calls back, one for each binder it came with. Its calls are one-way, and
+     * may arrive after that server died or was replaced: taken then, the old server's uid and
+     * permission were reported as the new one's, or the binder as ready while there was none.
+     */
+    private static final class ShizukuApplication extends IShizukuApplication.Stub {
+
+        private final IBinder of;
+
+        ShizukuApplication(IBinder of) {
+            this.of = of;
+        }
 
         @Override
         public void bindApplication(Bundle data) {
-            serverUid = data.getInt(BIND_APPLICATION_SERVER_UID, -1);
-            serverApiVersion = data.getInt(BIND_APPLICATION_SERVER_VERSION, -1);
-            serverPatchVersion = data.getInt(BIND_APPLICATION_SERVER_PATCH_VERSION, -1);
-            serverContext = data.getString(BIND_APPLICATION_SERVER_SECONTEXT);
-            permissionGranted = data.getBoolean(BIND_APPLICATION_PERMISSION_GRANTED, false);
-            shouldShowRequestPermissionRationale = data.getBoolean(BIND_APPLICATION_SHOULD_SHOW_REQUEST_PERMISSION_RATIONALE, false);
+            synchronized (BINDER_LOCK) {
+                if (binder != of) return;
+                serverUid = data.getInt(BIND_APPLICATION_SERVER_UID, -1);
+                serverApiVersion = data.getInt(BIND_APPLICATION_SERVER_VERSION, -1);
+                serverPatchVersion = data.getInt(BIND_APPLICATION_SERVER_PATCH_VERSION, -1);
+                serverContext = data.getString(BIND_APPLICATION_SERVER_SECONTEXT);
+                permissionGranted = data.getBoolean(BIND_APPLICATION_PERMISSION_GRANTED, false);
+                shouldShowRequestPermissionRationale = data.getBoolean(BIND_APPLICATION_SHOULD_SHOW_REQUEST_PERMISSION_RATIONALE, false);
+            }
 
-            scheduleBinderReceivedListeners();
+            scheduleBinderReceivedListeners(of);
         }
 
         @Override
         public void dispatchRequestPermissionResult(int requestCode, Bundle data) {
             boolean allowed = data.getBoolean(REQUEST_PERMISSION_REPLY_ALLOWED, false);
+            synchronized (BINDER_LOCK) {
+                if (binder != of) return;
+                permissionGranted = allowed;
+                if (allowed) shouldShowRequestPermissionRationale = false;
+            }
             scheduleRequestPermissionResultListener(requestCode, allowed ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED);
         }
 
@@ -71,14 +92,48 @@ public class Shizuku {
         public void showPermissionConfirmation(int requestUid, int requestPid, String requestPackageName, int requestCode) {
             // non-app
         }
-    };
+    }
 
-    private static final IBinder.DeathRecipient DEATH_RECIPIENT = () -> {
+    /** Guards the change from one binder to the next. Not held while the server is called. */
+    private static final Object BINDER_LOCK = new Object();
+
+    /** Guarded by [BINDER_LOCK]: the recipient linked to the current binder. */
+    private static IBinder.DeathRecipient deathRecipient;
+
+    /** Of one binder, so that a late report about an old one cannot take the new one away. */
+    private static class BinderDeath implements IBinder.DeathRecipient {
+
+        private final IBinder of;
+
+        private BinderDeath(IBinder of) {
+            this.of = of;
+        }
+
+        @Override
+        public void binderDied() {
+            synchronized (BINDER_LOCK) {
+                if (binder != of) return;
+                clearBinderLocked();
+            }
+            scheduleBinderDeadListeners();
+        }
+    }
+
+    private static void clearBinderLocked() {
         binderReady = false;
-        onBinderReceived(null, null);
-    };
+        binder = null;
+        service = null;
+        deathRecipient = null;
+        serverUid = -1;
+        serverApiVersion = -1;
+        serverPatchVersion = -1;
+        serverContext = null;
+        permissionGranted = false;
+        shouldShowRequestPermissionRationale = false;
+        preV11 = false;
+    }
 
-    private static boolean attachApplicationV13(IBinder binder, String packageName) throws RemoteException {
+    private static boolean attachApplicationV13(IBinder binder, IShizukuApplication application, String packageName) throws RemoteException {
         boolean result;
 
         Bundle args = new Bundle();
@@ -89,7 +144,7 @@ public class Shizuku {
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken("moe.shizuku.server.IShizukuService");
-            data.writeStrongBinder(SHIZUKU_APPLICATION.asBinder());
+            data.writeStrongBinder(application.asBinder());
             data.writeInt(1);
             args.writeToParcel(data, 0);
             result = binder.transact(18 /*IShizukuService.Stub.TRANSACTION_attachApplication*/, data, reply, 0);
@@ -102,14 +157,14 @@ public class Shizuku {
         return result;
     }
 
-    private static boolean attachApplicationV11(IBinder binder, String packageName) throws RemoteException {
+    private static boolean attachApplicationV11(IBinder binder, IShizukuApplication application, String packageName) throws RemoteException {
         boolean result;
 
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken("moe.shizuku.server.IShizukuService");
-            data.writeStrongBinder(SHIZUKU_APPLICATION.asBinder());
+            data.writeStrongBinder(application.asBinder());
             data.writeString(packageName);
             result = binder.transact(14 /*IShizukuService.Stub.TRANSACTION_attachApplication*/, data, reply, 0);
             reply.readException();
@@ -121,45 +176,69 @@ public class Shizuku {
         return result;
     }
 
+    /**
+     * Takes [newBinder] as the server's. Returns whether it is the binder held now: false for
+     * one that arrived dead, which is not taken.
+     */
     @RestrictTo(LIBRARY_GROUP_PREFIX)
-    public static void onBinderReceived(@Nullable IBinder newBinder, String packageName) {
-        if (binder == newBinder) return;
+    public static boolean onBinderReceived(@Nullable IBinder newBinder, String packageName) {
+        synchronized (BINDER_LOCK) {
+            if (binder == newBinder) return newBinder != null;
 
-        if (newBinder == null) {
-            binder = null;
-            service = null;
-            serverUid = -1;
-            serverApiVersion = -1;
-            serverContext = null;
-
-            scheduleBinderDeadListeners();
-        } else {
-            if (binder != null) {
-                binder.unlinkToDeath(DEATH_RECIPIENT, 0);
-            }
-            binder = newBinder;
-            service = IShizukuService.Stub.asInterface(newBinder);
-
-            try {
-                binder.linkToDeath(DEATH_RECIPIENT, 0);
-            } catch (Throwable e) {
-                Log.i("ShizukuApplication", "attachApplication");
-            }
-
-            try {
-                if (!attachApplicationV13(binder, packageName) && !attachApplicationV11(binder, packageName)) {
-                    preV11 = true;
+            // Its death is listened for before it is taken: one that arrived dead was taken
+            // anyway, in place of the binder held before, and with no death to be told of, it
+            // stayed for good, and those waiting for the server's death were never told.
+            BinderDeath newDeathRecipient = null;
+            if (newBinder != null) {
+                newDeathRecipient = new BinderDeath(newBinder);
+                try {
+                    newBinder.linkToDeath(newDeathRecipient, 0);
+                } catch (Throwable e) {
+                    Log.w("ShizukuApplication", "binder received dead, not taken", e);
+                    return false;
                 }
-                Log.i("ShizukuApplication", "attachApplication");
-            } catch (Throwable e) {
-                Log.w("ShizukuApplication", Log.getStackTraceString(e));
             }
 
-            if (preV11) {
-                binderReady = true;
-                scheduleBinderReceivedListeners();
+            if (binder != null && deathRecipient != null) {
+                try {
+                    binder.unlinkToDeath(deathRecipient, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            // What was known of the server before goes with it: kept, the new binder was ready
+            // at once, with the old server's uid and permission, until the new one told its own.
+            clearBinderLocked();
+            if (newBinder != null) {
+                binder = newBinder;
+                service = IShizukuService.Stub.asInterface(newBinder);
+                preV11 = false;
+                deathRecipient = newDeathRecipient;
             }
         }
+
+        if (newBinder == null) {
+            scheduleBinderDeadListeners();
+            return false;
+        }
+
+        boolean attached = true;
+        IShizukuApplication application = new ShizukuApplication(newBinder);
+        try {
+            attached = attachApplicationV13(newBinder, application, packageName) || attachApplicationV11(newBinder, application, packageName);
+            Log.i("ShizukuApplication", "attachApplication");
+        } catch (Throwable e) {
+            Log.w("ShizukuApplication", Log.getStackTraceString(e));
+        }
+
+        if (!attached) {
+            synchronized (BINDER_LOCK) {
+                if (binder != newBinder) return true;
+                preV11 = true;
+            }
+            scheduleBinderReceivedListeners(newBinder);
+        }
+        return true;
     }
 
     public interface OnBinderReceivedListener {
@@ -271,7 +350,12 @@ public class Shizuku {
     }
 
     private static void addBinderReceivedListener(@NonNull OnBinderReceivedListener listener, boolean sticky, @Nullable Handler handler) {
-        if (sticky && binderReady) {
+        boolean notifyNow;
+        synchronized (RECEIVED_LISTENERS) {
+            notifyNow = sticky && binderReady;
+            RECEIVED_LISTENERS.add(new ListenerHolder<>(listener, handler));
+        }
+        if (notifyNow) {
             if (handler != null) {
                 handler.post(listener::onBinderReceived);
             } else if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -279,9 +363,6 @@ public class Shizuku {
             } else {
                 MAIN_HANDLER.post(listener::onBinderReceived);
             }
-        }
-        synchronized (RECEIVED_LISTENERS) {
-            RECEIVED_LISTENERS.add(new ListenerHolder<>(listener, handler));
         }
     }
 
@@ -298,21 +379,29 @@ public class Shizuku {
         }
     }
 
-    private static void scheduleBinderReceivedListeners() {
-        synchronized (RECEIVED_LISTENERS) {
-            for (ListenerHolder<OnBinderReceivedListener> holder : RECEIVED_LISTENERS) {
-                if (holder.handler != null) {
-                    holder.handler.post(holder.listener::onBinderReceived);
+    /** Tells the listeners that [of] is ready, if it is still the binder held. */
+    private static void scheduleBinderReceivedListeners(IBinder of) {
+        List<ListenerHolder<OnBinderReceivedListener>> snapshot;
+        // In this order only: the binder's lock, then the listeners'. Ready only while the
+        // binder is the one held, so never with none.
+        synchronized (BINDER_LOCK) {
+            if (binder != of) return;
+            synchronized (RECEIVED_LISTENERS) {
+                binderReady = true;
+                snapshot = new ArrayList<>(RECEIVED_LISTENERS);
+            }
+        }
+        for (ListenerHolder<OnBinderReceivedListener> holder : snapshot) {
+            if (holder.handler != null) {
+                holder.handler.post(holder.listener::onBinderReceived);
+            } else {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    holder.listener.onBinderReceived();
                 } else {
-                    if (Looper.myLooper() == Looper.getMainLooper()) {
-                        holder.listener.onBinderReceived();
-                    } else {
-                        MAIN_HANDLER.post(holder.listener::onBinderReceived);
-                    }
+                    MAIN_HANDLER.post(holder.listener::onBinderReceived);
                 }
             }
         }
-        binderReady = true;
     }
 
     /**
@@ -354,18 +443,20 @@ public class Shizuku {
     }
 
     private static void scheduleBinderDeadListeners() {
+        // A copy, as a listener called from here may remove itself or add another.
+        List<ListenerHolder<OnBinderDeadListener>> snapshot;
         synchronized (RECEIVED_LISTENERS) {
-            for (ListenerHolder<OnBinderDeadListener> holder : DEAD_LISTENERS) {
-                if (holder.handler != null) {
-                    holder.handler.post(holder.listener::onBinderDead);
+            snapshot = new ArrayList<>(DEAD_LISTENERS);
+        }
+        for (ListenerHolder<OnBinderDeadListener> holder : snapshot) {
+            if (holder.handler != null) {
+                holder.handler.post(holder.listener::onBinderDead);
+            } else {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    holder.listener.onBinderDead();
                 } else {
-                    if (Looper.myLooper() == Looper.getMainLooper()) {
-                        holder.listener.onBinderDead();
-                    } else {
-                        MAIN_HANDLER.post(holder.listener::onBinderDead);
-                    }
+                    MAIN_HANDLER.post(holder.listener::onBinderDead);
                 }
-
             }
         }
     }
@@ -409,16 +500,18 @@ public class Shizuku {
     }
 
     private static void scheduleRequestPermissionResultListener(int requestCode, int result) {
+        List<ListenerHolder<OnRequestPermissionResultListener>> snapshot;
         synchronized (RECEIVED_LISTENERS) {
-            for (ListenerHolder<OnRequestPermissionResultListener> holder : PERMISSION_LISTENERS) {
-                if (holder.handler != null) {
-                    holder.handler.post(() -> holder.listener.onRequestPermissionResult(requestCode, result));
+            snapshot = new ArrayList<>(PERMISSION_LISTENERS);
+        }
+        for (ListenerHolder<OnRequestPermissionResultListener> holder : snapshot) {
+            if (holder.handler != null) {
+                holder.handler.post(() -> holder.listener.onRequestPermissionResult(requestCode, result));
+            } else {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    holder.listener.onRequestPermissionResult(requestCode, result);
                 } else {
-                    if (Looper.myLooper() == Looper.getMainLooper()) {
-                        holder.listener.onRequestPermissionResult(requestCode, result);
-                    } else {
-                        MAIN_HANDLER.post(() -> holder.listener.onRequestPermissionResult(requestCode, result));
-                    }
+                    MAIN_HANDLER.post(() -> holder.listener.onRequestPermissionResult(requestCode, result));
                 }
             }
         }
@@ -426,10 +519,12 @@ public class Shizuku {
 
     @NonNull
     protected static IShizukuService requireService() {
-        if (service == null) {
+        // Read once: it can be cleared by the server's death between a check and a second read.
+        IShizukuService s = service;
+        if (s == null) {
             throw new IllegalStateException("binder haven't been received");
         }
-        return service;
+        return s;
     }
 
     /**
@@ -452,7 +547,8 @@ public class Shizuku {
      * @see #addBinderDeadListener(OnBinderDeadListener)
      */
     public static boolean pingBinder() {
-        return binder != null && binder.pingBinder();
+        IBinder b = binder;
+        return b != null && b.pingBinder();
     }
 
     private static RuntimeException rethrowAsRuntimeException(RemoteException e) {
@@ -606,7 +702,8 @@ public class Shizuku {
         /**
          * Tag is used to distinguish different services.
          * <p>If you want to obfuscate the user service class, you need to set a stable tag.
-         * <p>By default, user service is shared by the same packages installed in all users.
+         * <p>Each user has its own services: the same package in a work profile does not share them.
+         * (Servers older than this library shared them between all users.)
          *
          * @param tag Tag
          */
@@ -629,6 +726,7 @@ public class Shizuku {
 
         /**
          * Set if the service is debuggable. The process can be found when "Show all processes" is enabled.
+         * <p>Servers may ignore this for an app that is not debuggable itself.
          *
          * @param debuggable Debuggable
          */
@@ -777,6 +875,9 @@ public class Shizuku {
      * You need to implement a "destroy" method in your service,
      * or the service will not be killed.
      *
+     * @param conn   With {@code remove} false, the connection to remove, or null for all of this
+     *               process's connections to the service. The others stay connected, and a service
+     *               that is not a daemon ends once none is left.
      * @param remove Remove (kill) the remote user service.
      * @see Shizuku#bindUserService(UserServiceArgs, ServiceConnection)
      */
@@ -798,6 +899,12 @@ public class Shizuku {
              */
 
             ShizukuServiceConnection connection = ShizukuServiceConnections.get(args);
+
+            // The server knows one connection per service of this process, shared by all of its
+            // ServiceConnections: it goes with the last of them.
+            if (conn != null && !connection.removeConnection(conn)) {
+                return;
+            }
 
             /*
              * For newer versions of the server, we can just call removeUserService with remove=false.
@@ -863,7 +970,8 @@ public class Shizuku {
      * @since Added from version 11
      */
     public static int checkSelfPermission() {
-        if (permissionGranted) return PackageManager.PERMISSION_GRANTED;
+        // Asked each time: the user can allow or deny this app in the manager while it runs, and
+        // a value kept from before said so until the app was restarted.
         try {
             permissionGranted = requireService().checkSelfPermission();
         } catch (RemoteException e) {
@@ -878,8 +986,8 @@ public class Shizuku {
      * @since Added from version 11
      */
     public static boolean shouldShowRequestPermissionRationale() {
-        if (permissionGranted) return false;
-        if (shouldShowRequestPermissionRationale) return true;
+        // Asked each time, like checkSelfPermission: an app allowed since in the manager was told
+        // forever to explain why it asks.
         try {
             shouldShowRequestPermissionRationale = requireService().shouldShowRequestPermissionRationale();
         } catch (RemoteException e) {

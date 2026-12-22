@@ -1,5 +1,7 @@
 package rikka.shizuku.server;
 
+import android.os.IBinder;
+
 import static rikka.shizuku.ShizukuApiConstants.REQUEST_PERMISSION_REPLY_ALLOWED;
 
 import android.os.Bundle;
@@ -16,7 +18,14 @@ public class ClientRecord {
     public final IShizukuApplication client;
     public final String packageName;
     public final int apiVersion;
-    public boolean allowed;
+    public volatile boolean allowed;
+
+    /**
+     * Removes this record when its app process dies. Held here, for as long as the record: recent
+     * Android versions may hold a death recipient only weakly, and one that was collected would
+     * leave the record of a dead process behind.
+     */
+    IBinder.DeathRecipient deathRecipient;
 
     public ClientRecord(int uid, int pid, IShizukuApplication client, String packageName, int apiVersion) {
         this.uid = uid;
