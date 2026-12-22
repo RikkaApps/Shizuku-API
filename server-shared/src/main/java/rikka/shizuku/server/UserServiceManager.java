@@ -244,6 +244,18 @@ public abstract class UserServiceManager {
             }
 
             @Override
+            protected void removeSelfNotStarted() {
+                // Under the lock a service attaches under, and connections are added under: one
+                // that came at the last moment stays, and nobody is told twice.
+                synchronized (UserServiceManager.this) {
+                    if (service != null || destroyed) {
+                        return;
+                    }
+                    super.removeSelfNotStarted();
+                }
+            }
+
+            @Override
             protected void removeSelfIfUnused() {
                 // Asked again under the lock that a new connection is registered under: one that
                 // arrived since the last one died keeps the service.
@@ -319,13 +331,44 @@ public abstract class UserServiceManager {
             try (OutputStream os = process.getOutputStream()) {
                 os.write((token + "\n").getBytes());
             }
+            watchStart(record, process);
         } catch (Throwable e) {
             if (process != null) {
                 process.destroy();
             }
             LOGGER.w(e, "Failed to start user service %s (%s)", key, record.logId());
-            record.removeSelf();
+            record.removeSelfNotStarted();
         }
+    }
+
+    /** How often a process that has not attached its service yet is looked at. */
+    private static final long START_WATCH_INTERVAL_MS = 200;
+
+    /**
+     * Until [record]'s service attaches or its time is up, looks whether [process] still runs. One
+     * that ended, as its class is missing or its constructor threw, attaches nothing: kept, the
+     * record answered every new bind for the rest of that time, with no process started for it.
+     */
+    private static void watchStart(UserServiceRecord record, java.lang.Process process) {
+        Thread thread = new Thread(() -> {
+            while (record.starting && !record.destroyed) {
+                try {
+                    int code = process.exitValue();
+                    LOGGER.w("Process of service record %s ended with %d before it attached", record.logId(), code);
+                    record.removeSelfNotStarted();
+                    return;
+                } catch (IllegalThreadStateException e) {
+                    // Still running.
+                }
+                try {
+                    Thread.sleep(START_WATCH_INTERVAL_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "user-service-start-" + record.logId());
+        thread.setDaemon(true);
+        thread.start();
     }
 
     /**

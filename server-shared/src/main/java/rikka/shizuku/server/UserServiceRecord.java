@@ -91,7 +91,7 @@ public abstract class UserServiceRecord {
         startTimeoutCallback = () -> {
             if (starting) {
                 LOGGER.w("Service record %s is not started in %d ms", logId(), timeoutMillis);
-                removeSelf();
+                removeSelfNotStarted();
             }
         };
         HandlerUtil.getMainHandler().postDelayed(startTimeoutCallback, timeoutMillis);
@@ -154,6 +154,12 @@ public abstract class UserServiceRecord {
     }
 
     public abstract void removeSelf();
+
+    /** For a service that did not come: its connections are told, which would wait on for it. */
+    protected void removeSelfNotStarted() {
+        broadcastBinderDied();
+        removeSelf();
+    }
 
     /** Whether nothing is connected to a service that only runs for its connections. */
     protected final boolean isUnused() {
