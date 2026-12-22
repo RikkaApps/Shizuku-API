@@ -37,11 +37,30 @@ int restore_fd(int fd, const termios &old_termios) {
     return 0;
 }
 
+/**
+ * Waits until [fd] is ready. For a descriptor in non-blocking mode, which rish's terminal is when
+ * another program there left it so: the mode is the open file's, shared by all that use it.
+ */
+static bool wait_ready(int fd, short events) {
+    struct pollfd p = {fd, events, 0};
+    if (TEMP_FAILURE_RETRY(poll(&p, 1, -1)) < 0) {
+        PLOGE("poll");
+        return false;
+    }
+    return true;
+}
+
+static bool would_block() {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
 static int write_full(int fd, const void *buf, size_t count) {
     while (count > 0) {
         ssize_t size = write(fd, buf, count < SSIZE_MAX ? count : SSIZE_MAX);
         if (size < 0) {
             if (errno == EINTR)
+                continue;
+            if (would_block() && wait_ready(fd, POLLOUT))
                 continue;
             return -1;
         }
@@ -89,6 +108,9 @@ void transfer(int in, int out, bool close_in, bool close_out, const std::functio
             }
         }
         len = TEMP_FAILURE_RETRY(read(in, buf, 8192));
+        if (len < 0 && would_block() && wait_ready(in, POLLIN)) {
+            continue;
+        }
         if (len <= 0) {
             break;
         }
